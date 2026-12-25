@@ -1,0 +1,44 @@
+#!/bin/sh
+# Bootstrap only. All build and dependency decisions live in tools/workspace.rs.
+set -eu
+cd "$(dirname "$0")"
+case "${1:-help}" in
+    help|-h|--help) echo 'Usage: ./unity-rs verify | sources | build | bundle | install | wayland | wayland-test'; exit 0 ;;
+    install)
+        . /etc/os-release
+        if [ "$ID:${VERSION_ID:-}:$(uname -m)" != ubuntu:26.04:x86_64 ]; then
+            echo 'Native installation requires Ubuntu 26.04 amd64. Use ./unity-rs build to produce packages here.' >&2
+            exit 1
+        fi ;;
+    verify|sources|build|bundle|wayland|wayland-test) ;;
+    *) echo 'Unknown command. Run ./unity-rs help.' >&2; exit 2 ;;
+esac
+if [ "$(id -u)" = 0 ]; then echo 'Run as a regular user.' >&2; exit 1; fi
+set -- "$1"
+command -v rustc >/dev/null || set -- "$@" rustc
+command -v dpkg-source >/dev/null || set -- "$@" dpkg-dev
+command -v patch >/dev/null || set -- "$@" patch
+case "$1" in
+    build|install|bundle|wayland|wayland-test)
+        command -v curl >/dev/null || set -- "$@" curl ca-certificates
+        command -v bwrap >/dev/null || set -- "$@" bubblewrap ;;
+esac
+case "$1" in
+    wayland|wayland-test)
+        command -v cargo >/dev/null || set -- "$@" cargo
+        pkg-config --exists xkbcommon 2>/dev/null || set -- "$@" pkg-config libxkbcommon-dev
+        if [ "$1" = wayland-test ]; then
+            (command -v compare && command -v convert) > /dev/null || set -- "$@" imagemagick
+        fi ;;
+esac
+action=$1
+shift
+if [ "$#" -gt 0 ]; then
+    sudo apt-get update
+    sudo apt-get install --no-install-recommends "$@"
+fi
+mkdir -p .unity
+exec 9>.unity/lock
+flock -n 9 || { echo 'Unity build already running.' >&2; exit 1; }
+rustc --edition=2021 tools/workspace.rs -o .unity/workspace
+exec .unity/workspace "$action"
