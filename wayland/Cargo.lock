@@ -1522,6 +1522,7 @@ dependencies = [
  "ab_glyph",
  "bitflags 2.13.2",
  "smithay",
+ "wayland-protocols-plasma",
 ]
 
 [[package]]
@@ -1688,6 +1689,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]

@@ -98,6 +98,8 @@ pub enum IpcCommand {
     GetWorkspace,
     SetWorkspace { col: u8, row: u8 },
     MoveToWorkspace { id: u64, col: u8, row: u8 },
+    RaiseShell(bool),
+    TriggerShellAction(String),
 }
 
 pub fn json_escape(input: &str) -> String {
@@ -201,6 +203,10 @@ pub fn parse_command(line: &str) -> Option<IpcCommand> {
             col: find_json_i64(line, "col")? as u8,
             row: find_json_i64(line, "row")? as u8,
         }),
+        "raise_shell" => Some(IpcCommand::RaiseShell(find_json_bool(line, "raised")?)),
+        "shell_action" => Some(IpcCommand::TriggerShellAction(
+            find_json_str(line, "action")?.to_string(),
+        )),
         _ => None,
     }
 }
@@ -220,6 +226,9 @@ pub fn format_window_json(
     let minimized = window_ext::window_is_minimized(window);
     let decorated = window_ext::window_is_decorated(window);
     let (ws_col, ws_row) = window_ext::window_workspace(window);
+    let (am_svc, am_path) = window_ext::window_appmenu(window);
+    let am_svc_json = json_escape(&am_svc);
+    let am_path_json = json_escape(&am_path);
     let saved = window_ext::window_saved_geometry(window).unwrap_or_else(|| Rectangle::new(loc, size));
     format!(
         "{{\"id\":{id},\"kind\":\"{kind}\",\"app_id\":{app_id},\"title\":{title},\
@@ -227,12 +236,58 @@ pub fn format_window_json(
         \"saved_x\":{},\"saved_y\":{},\"saved_w\":{},\"saved_h\":{},\
         \"active\":{active},\"maximized\":{maximized},\"fullscreen\":{fullscreen},\
         \"minimized\":{minimized},\"decorated\":{decorated},\
-        \"workspace_col\":{ws_col},\"workspace_row\":{ws_row}}}",
+        \"workspace_col\":{ws_col},\"workspace_row\":{ws_row},\
+        \"appmenu_service\":{am_svc_json},\"appmenu_path\":{am_path_json}}}",
         loc.x, loc.y, size.w, size.h, saved.loc.x, saved.loc.y, saved.size.w, saved.size.h
     )
 }
 
 impl Unity {
+    pub fn has_ipc_subscribers(&self) -> bool {
+        self.ipc
+            .as_ref()
+            .is_some_and(|ipc| ipc.clients.iter().any(|c| c.subscribed))
+    }
+
+    pub fn emit_backdrop_updated(&mut self, w: i32, h: i32, gen: u32) {
+        let payload = format!(
+            "{{\"event\":\"backdrop_updated\",\"w\":{w},\"h\":{h},\"gen\":{gen}}}\n"
+        );
+        let Some(ipc) = self.ipc.as_mut() else {
+            return;
+        };
+        ipc.clients.retain_mut(|client| {
+            if !client.subscribed {
+                return true;
+            }
+            match client.stream.write_all(payload.as_bytes()) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+                Err(_) => false,
+            }
+        });
+    }
+
+    pub fn emit_shell_action(&mut self, action: &str) {
+        let payload = format!(
+            "{{\"event\":\"shell_action\",\"action\":{}}}\n",
+            json_escape(action)
+        );
+        let Some(ipc) = self.ipc.as_mut() else {
+            return;
+        };
+        ipc.clients.retain_mut(|client| {
+            if !client.subscribed {
+                return true;
+            }
+            match client.stream.write_all(payload.as_bytes()) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+                Err(_) => false,
+            }
+        });
+    }
+
     pub fn emit_ipc_event(&mut self, event: &str, window: Option<&Window>) {
         let payload = if let Some(w) = window {
             let loc = self.space.element_location(w).unwrap_or_default();
@@ -267,6 +322,7 @@ impl Unity {
         let Some(mut ipc) = self.ipc.take() else {
             return;
         };
+        let mut broadcast_payloads: Vec<String> = Vec::new();
         let mut i = 0;
         while i < ipc.clients.len() {
             let mut buf = [0u8; 4096];
@@ -298,6 +354,13 @@ impl Unity {
                         ipc.clients[i].subscribed = true;
                         responses.push("{\"ok\":true,\"subscribed\":true}\n".to_string());
                     }
+                    Some(IpcCommand::TriggerShellAction(action)) => {
+                        broadcast_payloads.push(format!(
+                            "{{\"event\":\"shell_action\",\"action\":{}}}\n",
+                            json_escape(&action)
+                        ));
+                        responses.push("{\"ok\":true}\n".to_string());
+                    }
                     Some(cmd) => {
                         responses.push(self.execute_ipc_command(cmd));
                     }
@@ -319,6 +382,18 @@ impl Unity {
             } else {
                 i += 1;
             }
+        }
+        for payload in broadcast_payloads {
+            ipc.clients.retain_mut(|client| {
+                if !client.subscribed {
+                    return true;
+                }
+                match client.stream.write_all(payload.as_bytes()) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+                    Err(_) => false,
+                }
+            });
         }
         self.ipc = Some(ipc);
     }
@@ -503,6 +578,14 @@ impl Unity {
                     "{\"ok\":false,\"error\":\"not_found\"}\n".to_string()
                 }
             }
+            IpcCommand::RaiseShell(raised) => {
+                self.set_shell_raised(raised);
+                format!("{{\"ok\":true,\"raised\":{}}}\n", self.shell_raised)
+            }
+            IpcCommand::TriggerShellAction(action) => {
+                self.emit_shell_action(&action);
+                "{\"ok\":true}\n".to_string()
+            }
         }
     }
 }
@@ -552,6 +635,14 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"op":"move_to_workspace","id":9,"col":1,"row":1}"#),
             Some(IpcCommand::MoveToWorkspace { id: 9, col: 1, row: 1 })
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"raise_shell","raised":true}"#),
+            Some(IpcCommand::RaiseShell(true))
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"shell_action","action":"dash"}"#),
+            Some(IpcCommand::TriggerShellAction("dash".into()))
         );
         assert_eq!(parse_command(r#"{"op":"unknown"}"#), None);
     }

@@ -33,10 +33,6 @@ configure_file (${CMAKE_SOURCE_DIR}/data/${UNITY_SCHEMAS} ${CMAKE_BINARY_DIR}/se
 configure_file (${CMAKE_SOURCE_DIR}/tests/data/${UNITY_TEST_SCHEMAS} ${CMAKE_BINARY_DIR}/settings/${UNITY_TEST_SCHEMAS})
 execute_process (COMMAND ${_glib_comple_schemas} ${CMAKE_BINARY_DIR}/settings)
 
-# Upstart
-configure_file(unity7.conf.in ${CMAKE_CURRENT_BINARY_DIR}/unity7.conf @ONLY)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/unity7.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/upstart/sessions)
-
 # Systemd
 configure_file(unity7.service.in ${CMAKE_CURRENT_BINARY_DIR}/unity7.service @ONLY)
 pkg_get_variable(SYSTEMD_USER_DIR systemd systemduserunitdir)
@@ -44,4 +40,6 @@ if(NOT SYSTEMD_USER_DIR)
   set(SYSTEMD_USER_DIR "/usr/lib/systemd/user") # fallback if systemd pkg-config data is unavailable
 endif()
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/unity7.service DESTINATION ${SYSTEMD_USER_DIR})
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/unity7.override DESTINATION ${CMAKE_INSTALL_DATADIR}/upstart/systemd-session/upstart)
+
+# Wayland session
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/unity-wayland.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/wayland-sessions)

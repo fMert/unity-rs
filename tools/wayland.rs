@@ -43,6 +43,31 @@ fn compositor() -> Result {
     ]))
 }
 
+pub fn compositor_release() -> Result<PathBuf> {
+    verify()?;
+    let cache = Path::new(".unity/wayland-vendor");
+    let stamp = cache.join(".archive");
+    if fs::read_to_string(&stamp).as_deref().ok() != Some(CRATES) {
+        if cache.exists() {
+            fs::remove_dir_all(cache)?;
+        }
+        run(Command::new("tar").args(["-xJf", "vendor/wayland-crates.tar.xz", "-C", ".unity"]))?;
+        fs::write(stamp, CRATES)?;
+    }
+    run(Command::new("cargo").args([
+        "--config",
+        "wayland/vendor.toml",
+        "build",
+        "--release",
+        "--frozen",
+        "--manifest-path",
+        "wayland/Cargo.toml",
+        "--target-dir",
+        ".unity/wayland-target",
+    ]))?;
+    Ok(PathBuf::from(".unity/wayland-target/release/unity-wayland"))
+}
+
 fn image() -> Result {
     let dist = Path::new(DIST);
     if !dist.join("SHA256SUMS").is_file() {
@@ -214,6 +239,12 @@ pub fn preview(mode: Mode) -> Result {
                 }
             }
         }
+        let shell_bin = Path::new(".unity/packages/unity/obj-x86_64-linux-gnu/unity-standalone/unity-wayland-shell");
+        if mode == Mode::Session && shell_bin.is_file() {
+            cmd.arg("--ro-bind")
+                .arg(shell_bin)
+                .arg("/run/unity-wayland-shell");
+        }
         cmd.arg("--ro-bind").arg(socket).args([
             "/run/parent",
             "--setenv",
@@ -222,12 +253,34 @@ pub fn preview(mode: Mode) -> Result {
             "dbus-run-session",
             "--",
             "unity-wayland",
-            if mode == Mode::Session {
-                "--session"
-            } else {
-                "--unity"
-            },
         ]);
+        if mode == Mode::Session {
+            if shell_bin.is_file() {
+                cmd.args([
+                    "--session",
+                    "sh",
+                    "-ec",
+                    r#"
+                        for svc in \
+                            /usr/lib/x86_64-linux-gnu/unity/unity-panel-service \
+                            /usr/lib/x86_64-linux-gnu/indicator-datetime/indicator-datetime-service \
+                            /usr/lib/x86_64-linux-gnu/indicator-sound/indicator-sound-service \
+                            /usr/lib/x86_64-linux-gnu/indicator-power/indicator-power-service \
+                            /usr/lib/x86_64-linux-gnu/indicator-session/indicator-session-service \
+                            /usr/lib/x86_64-linux-gnu/unity-scope-home/unity-scope-home \
+                            /usr/libexec/notify-osd; do
+                            [ -x "$svc" ] && GDK_BACKEND=x11 "$svc" >/dev/null 2>&1 &
+                        done
+                        [ -x /usr/bin/unity-scope-loader ] && /usr/bin/unity-scope-loader applications/applications.scope applications/scopes.scope commands.scope >/dev/null 2>&1 &
+                        exec /run/unity-wayland-shell --no-window-decorations
+                    "#,
+                ]);
+            } else {
+                cmd.arg("--session");
+            }
+        } else {
+            cmd.arg("--unity");
+        }
     } else {
         fs::create_dir_all(".unity/captures")?;
         for name in ["inner.xwd", "outer.xwd", "outer.png"] {

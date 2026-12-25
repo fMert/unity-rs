@@ -20,7 +20,7 @@ Referans yalnızca İngilizce kısayol ekranını kapsar. Tam X11 oturumuyla gö
 
 ## Kaynak ve lisanslar
 
-Pencere yönetimi, giriş, protokol işleyicileri ve durum yönetiminde [Smithay Smallvil v0.7.0](https://github.com/Smithay/smithay/tree/a166cf4c94b5aedc332a65aa1dd753e8148829c3/smallvil) kaynakları uyarlandı. [MIT lisansı ve telif bildirimi](LICENSE.smithay) korunur. Derlemede kullanılan Smithay sürümü 0.7.1 (`backend_winit`, `desktop`, `wayland_frontend`, `xwayland` özellikleri; ek olarak MIT/Apache-2.0 lisanslı `encoding_rs`, `scopeguard` ve Apache-2.0 lisanslı `ab_glyph` paketleri `vendor/wayland-crates.tar.xz` içinde saklanır). GTK 3 örneği, XWayland ve ImageMagick ayrı programlar olarak çalıştırılır.
+Pencere yönetimi, giriş, protokol işleyicileri ve durum yönetiminde [Smithay Smallvil v0.7.0](https://github.com/Smithay/smithay/tree/a166cf4c94b5aedc332a65aa1dd753e8148829c3/smallvil) kaynakları uyarlandı. [MIT lisansı ve telif bildirimi](LICENSE.smithay) korunur. Derlemede kullanılan Smithay sürümü 0.7.1 (`backend_winit`, `desktop`, `wayland_frontend`, `xwayland` özellikleri; ek olarak MIT/Apache-2.0 lisanslı `encoding_rs`, `scopeguard`, Apache-2.0 lisanslı `ab_glyph` ve MIT lisanslı `wayland-protocols-plasma` 0.3.12 [`appmenu.xml` LGPL-2.1-or-later] paketleri `vendor/wayland-crates.tar.xz` içinde saklanır). GTK 3 örneği, XWayland ve ImageMagick ayrı programlar olarak çalıştırılır.
 
 Rust bağımlılıklarını güncellerken kilit dosyasını ve lisansları kontrol et. Depo kökünden aşağıdaki komutlarla arşivi yeniden oluştur. Ardından `./unity-rs verify` ve `./unity-rs wayland-test` çalıştır.
 

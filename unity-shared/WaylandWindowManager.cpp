@@ -71,6 +71,25 @@ bool ExtractJsonString(std::string const& json, std::string const& key, std::str
   return false;
 }
 
+bool ExtractJsonNullableString(std::string const& json, std::string const& key, std::string& out)
+{
+  if (ExtractJsonString(json, key, out))
+    return true;
+  std::string needle = "\"" + key + "\":";
+  auto pos = json.find(needle);
+  if (pos == std::string::npos)
+    return false;
+  pos += needle.size();
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
+    ++pos;
+  if (json.compare(pos, 4, "null") == 0)
+  {
+    out.clear();
+    return true;
+  }
+  return false;
+}
+
 bool ExtractJsonInt(std::string const& json, std::string const& key, int64_t& out)
 {
   std::string needle = "\"" + key + "\":";
@@ -257,6 +276,12 @@ void WaylandWindowManager::SetWorkArea(nux::Geometry const& rect)
   SendRequest(os.str());
 }
 
+void WaylandWindowManager::SetShellRaised(bool raised)
+{
+  SendRequest(raised ? "{\"op\":\"raise_shell\",\"raised\":true}"
+                     : "{\"op\":\"raise_shell\",\"raised\":false}");
+}
+
 void WaylandWindowManager::StartEventSubscription()
 {
   event_fd_ = ConnectSocket();
@@ -361,6 +386,8 @@ bool WaylandWindowManager::ApplyWindowUpdate(std::string const& obj,
   ExtractJsonString(obj, "kind", info.kind);
   ExtractJsonString(obj, "app_id", info.app_id);
   ExtractJsonString(obj, "title", info.title);
+  ExtractJsonNullableString(obj, "appmenu_service", info.appmenu_service);
+  ExtractJsonNullableString(obj, "appmenu_path", info.appmenu_path);
 
   int64_t x = 0, y = 0, w = 0, h = 0;
   if (ExtractJsonInt(obj, "x", x) && ExtractJsonInt(obj, "y", y) &&
@@ -402,6 +429,57 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
   std::string ev;
   if (!ExtractJsonString(line, "event", ev))
     return;
+
+  if (ev == "shell_action")
+  {
+    std::string action;
+    if (ExtractJsonString(line, "action", action) && !action.empty())
+      shell_action_requested.emit(action);
+    return;
+  }
+
+  if (ev == "backdrop_updated")
+  {
+    int64_t w = 0, h = 0, gen = 0;
+    if (ExtractJsonInt(line, "w", w) &&
+        ExtractJsonInt(line, "h", h) &&
+        ExtractJsonInt(line, "gen", gen))
+    {
+      backdrop_updated.emit(static_cast<int>(w),
+                            static_cast<int>(h),
+                            static_cast<uint32_t>(gen));
+    }
+    return;
+  }
+
+  if (ev == "appmenu_changed")
+  {
+    std::string win_obj_check;
+    if (!ExtractJsonObject(line, "window", win_obj_check))
+    {
+      int64_t id = 0;
+      if (ExtractJsonInt(line, "id", id) && id > 0)
+      {
+        Window wid = static_cast<Window>(id);
+        auto it = windows_.find(wid);
+        if (it != windows_.end())
+        {
+          std::string const prev_service = it->second.appmenu_service;
+          std::string const prev_path = it->second.appmenu_path;
+          ExtractJsonNullableString(line, "appmenu_service", it->second.appmenu_service);
+          ExtractJsonNullableString(line, "appmenu_path", it->second.appmenu_path);
+          if (prev_service != it->second.appmenu_service ||
+              prev_path != it->second.appmenu_path)
+          {
+            window_appmenu_changed.emit(wid,
+                                        it->second.appmenu_service,
+                                        it->second.appmenu_path);
+          }
+        }
+      }
+      return;
+    }
+  }
 
   if (ev == "workspace_changed")
   {
@@ -459,6 +537,11 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
       window_title_changed.emit(info.id, info.title);
     if (prev.app_id != info.app_id)
       window_app_id_changed.emit(info.id, info.app_id);
+    if (prev.appmenu_service != info.appmenu_service ||
+        prev.appmenu_path != info.appmenu_path)
+    {
+      window_appmenu_changed.emit(info.id, info.appmenu_service, info.appmenu_path);
+    }
   }
 
   if (ev == "window_mapped")
@@ -481,6 +564,10 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
     for (auto& kv : windows_)
       kv.second.active = (kv.first == info.id);
     active_window_ = info.id;
+    auto it = std::find(stacking_order_.begin(), stacking_order_.end(), info.id);
+    if (it != stacking_order_.end())
+      stacking_order_.erase(it);
+    stacking_order_.push_back(info.id);
     window_focus_changed.emit(info.id);
   }
   else if (ev == "geometry_changed")
@@ -492,21 +579,26 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
   }
   else if (ev == "window_updated")
   {
-    if (existed && prev.maximized != info.maximized)
+    if (!existed)
+    {
+      window_mapped.emit(info.id);
+      window_shown.emit(info.id);
+    }
+    if ((!existed && info.maximized) || (existed && prev.maximized != info.maximized))
     {
       if (info.maximized)
         window_maximized.emit(info.id);
       else
         window_restored.emit(info.id);
     }
-    if (existed && prev.fullscreen != info.fullscreen)
+    if ((!existed && info.fullscreen) || (existed && prev.fullscreen != info.fullscreen))
     {
       if (info.fullscreen)
         window_fullscreen.emit(info.id);
       else
         window_unfullscreen.emit(info.id);
     }
-    if (existed && prev.minimized != info.minimized)
+    if ((!existed && info.minimized) || (existed && prev.minimized != info.minimized))
     {
       if (info.minimized)
       {
@@ -653,7 +745,7 @@ bool WaylandWindowManager::IsWindowFullscreen(Window window_id) const
 bool WaylandWindowManager::IsWindowDecorated(Window window_id) const
 {
   auto it = windows_.find(window_id);
-  return it != windows_.end() && it->second.decorated && !it->second.maximized;
+  return it != windows_.end() && it->second.decorated && !it->second.maximized && !it->second.fullscreen;
 }
 
 bool WaylandWindowManager::IsWindowOnCurrentDesktop(Window window_id) const
@@ -664,9 +756,11 @@ bool WaylandWindowManager::IsWindowOnCurrentDesktop(Window window_id) const
          it->second.workspace_row == current_viewport_.y;
 }
 
-bool WaylandWindowManager::IsWindowObscured(Window) const
+bool WaylandWindowManager::IsWindowObscured(Window window_id) const
 {
-  return false;
+  if (in_show_desktop_)
+    return true;
+  return windows_.find(window_id) == windows_.end();
 }
 
 bool WaylandWindowManager::IsWindowMapped(Window window_id) const
@@ -714,7 +808,7 @@ bool WaylandWindowManager::IsWindowMaximizable(Window window_id) const
 bool WaylandWindowManager::HasWindowDecorations(Window window_id) const
 {
   auto it = windows_.find(window_id);
-  return it != windows_.end() && it->second.decorated;
+  return it != windows_.end() && (it->second.decorated || !it->second.fullscreen);
 }
 
 void WaylandWindowManager::ShowDesktop()
@@ -967,6 +1061,24 @@ std::string WaylandWindowManager::GetWindowKind(Window window_id) const
 {
   auto it = windows_.find(window_id);
   return it != windows_.end() ? it->second.kind : "";
+}
+
+bool WaylandWindowManager::GetWindowAppMenu(Window window_id,
+                                            std::string& service,
+                                            std::string& path) const
+{
+  auto it = windows_.find(window_id);
+  if (it == windows_.end() ||
+      it->second.appmenu_service.empty() ||
+      it->second.appmenu_path.empty())
+  {
+    service.clear();
+    path.clear();
+    return false;
+  }
+  service = it->second.appmenu_service;
+  path = it->second.appmenu_path;
+  return true;
 }
 
 void WaylandWindowManager::AddProperties(debug::IntrospectionData& introspection)

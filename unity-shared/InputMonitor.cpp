@@ -133,10 +133,20 @@ struct Monitor::Impl
 
   Impl()
     : xi_opcode_(0)
+    , xinput_enabled_(false)
     , event_filter_set_(false)
     , invoking_callbacks_(false)
   {
+    if (!GDK_IS_X11_DISPLAY(gdk_display_get_default()))
+    {
+      LOG_DEBUG(logger) << "Non-X11 GDK display; InputMonitor XInput2 disabled";
+      return;
+    }
+
     Display *dpy = gdk_x11_get_default_xdisplay();
+    if (!dpy)
+      return;
+
     int event_base, error_base;
 
     if (XQueryExtension(dpy, "XInputExtension", &xi_opcode_, &event_base, &error_base))
@@ -148,6 +158,10 @@ struct Monitor::Impl
       {
         LOG_ERROR(logger) << "Need XInput version "<< maj << "." << min << ", "
                           << "impossible, to setup an InputMonitor";
+      }
+      else
+      {
+        xinput_enabled_ = true;
       }
     }
     else
@@ -169,6 +183,9 @@ struct Monitor::Impl
 
   bool RegisterClient(Events type, EventCallback const& cb)
   {
+    if (!xinput_enabled_)
+      return false;
+
     bool added = false;
 
     if (type & Events::POINTER)
@@ -188,6 +205,9 @@ struct Monitor::Impl
 
   bool UnregisterClient(EventCallback const& cb)
   {
+    if (!xinput_enabled_)
+      return false;
+
     if (invoking_callbacks_)
     {
       // Delay the event removal if we're currently invoking a callback
@@ -225,8 +245,17 @@ struct Monitor::Impl
 
   void UpdateEventMonitor()
   {
+    if (!xinput_enabled_)
+      return;
+
     auto* nux_dpy = nux::GetGraphicsDisplay();
-    auto* dpy = nux_dpy ? nux_dpy->GetX11Display() : gdk_x11_get_default_xdisplay();
+    Display* dpy = nux_dpy ? nux_dpy->GetX11Display() : nullptr;
+    if (!dpy && GDK_IS_X11_DISPLAY(gdk_display_get_default()))
+      dpy = gdk_x11_get_default_xdisplay();
+
+    if (!dpy)
+      return;
+
     Window root = DefaultRootWindow(dpy);
 
     unsigned char master_dev_bits[XIMaskLen(XI_LASTEVENT)] = { 0 };
@@ -367,6 +396,7 @@ struct Monitor::Impl
   }
 
   int xi_opcode_;
+  bool xinput_enabled_;
   bool event_filter_set_;
   bool invoking_callbacks_;
   glib::Source::UniquePtr idle_removal_;

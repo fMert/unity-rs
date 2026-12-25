@@ -34,6 +34,8 @@ pub struct WindowMetaInner {
     pub saved_geometry: Option<Rectangle<i32, Logical>>,
     pub prefers_ssd: bool,
     pub workspace: (u8, u8),
+    pub appmenu_service: String,
+    pub appmenu_path: String,
     pub deco_cache: Option<CachedDeco>,
 }
 
@@ -243,7 +245,9 @@ pub fn window_set_saved_geometry(window: &Window, rect: Option<Rectangle<i32, Lo
 
 pub fn window_is_decorated(window: &Window) -> bool {
     if let Some(x11) = window.x11_surface() {
-        x11.is_decorated()
+        // In Smithay, `X11Surface::is_decorated()` is true when the client sets
+        // MWM_HINTS_DECORATIONS=0 (i.e. client draws its own CSD / borderless).
+        !x11.is_decorated()
     } else {
         WindowMeta::get_or_init(window)
             .inner
@@ -270,6 +274,21 @@ pub fn window_workspace(window: &Window) -> (u8, u8) {
 pub fn window_set_workspace(window: &Window, ws: (u8, u8)) {
     if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
         g.workspace = ws;
+    }
+}
+
+pub fn window_appmenu(window: &Window) -> (String, String) {
+    WindowMeta::get_or_init(window)
+        .inner
+        .lock()
+        .map(|g| (g.appmenu_service.clone(), g.appmenu_path.clone()))
+        .unwrap_or_default()
+}
+
+pub fn window_set_appmenu(window: &Window, service: String, path: String) {
+    if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
+        g.appmenu_service = service;
+        g.appmenu_path = path;
     }
 }
 

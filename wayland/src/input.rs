@@ -5,7 +5,7 @@
 
 use crate::{
     decorations::{self, DecoHit},
-    grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    grabs::{MoveSurfaceGrab, ResizeEdge, ResizeSurfaceGrab},
     state::{Unity, WORKSPACE_COLS, WORKSPACE_ROWS},
     window_ext::{self, TileZone},
 };
@@ -96,7 +96,13 @@ impl Unity {
                     self.close_window(&win);
                 }
             }
-            CompositorAction::CycleFocus(reverse) => self.cycle_focus(reverse),
+            CompositorAction::CycleFocus(reverse) => {
+                if self.has_ipc_subscribers() {
+                    self.emit_shell_action(if reverse { "switcher_prev" } else { "switcher" });
+                } else {
+                    self.cycle_focus(reverse);
+                }
+            }
             CompositorAction::MaximizeOrRestore => {
                 if let Some(win) = self.focused_window() {
                     if window_ext::window_is_maximized(&win) {
@@ -186,6 +192,7 @@ impl Unity {
                 let state = event.state();
                 let handle_shortcuts =
                     self.handle_shortcuts && !locked && !self.are_shortcuts_inhibited();
+                let mut shell_trigger: Option<&'static str> = None;
 
                 let action = self.seat.get_keyboard().unwrap().input::<CompositorAction, _>(
                     self,
@@ -193,11 +200,38 @@ impl Unity {
                     state,
                     serial,
                     time,
-                    |_, modifiers, keysym| {
-                        if handle_shortcuts && state == KeyState::Pressed {
-                            let sym = keysym.modified_sym().raw();
-                            if let Some(act) = match_unity_shortcut(modifiers, sym) {
-                                return FilterResult::Intercept(act);
+                    |unity, modifiers, keysym| {
+                        let sym = keysym.modified_sym().raw();
+                        let is_super = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
+                        let is_alt = sym == keysyms::KEY_Alt_L || sym == keysyms::KEY_Alt_R;
+                        if handle_shortcuts {
+                            if state == KeyState::Pressed {
+                                if is_super && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                                    unity.super_pressed_alone = true;
+                                    unity.super_press_time = Some(Instant::now());
+                                    unity.alt_pressed_alone = false;
+                                } else if is_alt && !modifiers.ctrl && !modifiers.logo && !modifiers.shift {
+                                    unity.alt_pressed_alone = true;
+                                    unity.super_pressed_alone = false;
+                                } else {
+                                    unity.super_pressed_alone = false;
+                                    unity.alt_pressed_alone = false;
+                                }
+                                if let Some(act) = match_unity_shortcut(modifiers, sym) {
+                                    return FilterResult::Intercept(act);
+                                }
+                            } else if state == KeyState::Released {
+                                if is_super && unity.super_pressed_alone {
+                                    unity.super_pressed_alone = false;
+                                    let held_long = unity
+                                        .super_press_time
+                                        .take()
+                                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(650));
+                                    shell_trigger = Some(if held_long { "shortcuts" } else { "dash" });
+                                } else if is_alt && unity.alt_pressed_alone {
+                                    unity.alt_pressed_alone = false;
+                                    shell_trigger = Some("hud");
+                                }
                             }
                         }
                         FilterResult::Forward
@@ -205,6 +239,8 @@ impl Unity {
                 );
                 if let Some(action) = action {
                     self.execute_action(action);
+                } else if let Some(trigger) = shell_trigger {
+                    self.emit_shell_action(trigger);
                 }
             }
             InputEvent::PointerMotion { event } => {
@@ -294,6 +330,67 @@ impl Unity {
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() && !locked {
                     let pos = pointer.current_location();
+                    let alt_held = self
+                        .seat
+                        .get_keyboard()
+                        .is_some_and(|kb| kb.modifier_state().alt);
+                    const BTN_LEFT: u32 = 0x110;
+                    const BTN_RIGHT: u32 = 0x111;
+
+                    // Classic Unity 7 / Compiz Alt+Left-Drag move & Alt+Right-Drag resize
+                    // anywhere inside a window (works for both CSD Wayland and XWayland apps).
+                    if self.handle_shortcuts && alt_held && (button == BTN_LEFT || button == BTN_RIGHT) {
+                        if let Some((window, loc)) = self
+                            .space
+                            .element_under(pos)
+                            .map(|(w, l)| (w.clone(), l))
+                        {
+                            if !window_ext::window_is_override_redirect(&window)
+                                && !Unity::is_shell_window(&window)
+                            {
+                                self.focus_window(Some(window.clone()), serial);
+                                let start_data = PointerGrabStartData {
+                                    focus: None,
+                                    button,
+                                    location: pos,
+                                };
+                                if button == BTN_LEFT {
+                                    if window_ext::window_is_maximized(&window) {
+                                        self.unmaximize_window(&window);
+                                    }
+                                    let cur_loc = self.space.element_location(&window).unwrap_or(loc);
+                                    let grab = MoveSurfaceGrab {
+                                        start_data,
+                                        window,
+                                        initial_window_location: cur_loc,
+                                    };
+                                    pointer.set_grab(self, grab, serial, Focus::Clear);
+                                } else {
+                                    let size = window.geometry().size;
+                                    let rel = pos - loc.to_f64();
+                                    let mut edges = ResizeEdge::empty();
+                                    edges |= if rel.x < size.w as f64 * 0.5 {
+                                        ResizeEdge::LEFT
+                                    } else {
+                                        ResizeEdge::RIGHT
+                                    };
+                                    edges |= if rel.y < size.h as f64 * 0.5 {
+                                        ResizeEdge::TOP
+                                    } else {
+                                        ResizeEdge::BOTTOM
+                                    };
+                                    let grab = ResizeSurfaceGrab::start(
+                                        start_data,
+                                        window,
+                                        edges,
+                                        Rectangle::new(loc, size),
+                                    );
+                                    pointer.set_grab(self, grab, serial, Focus::Clear);
+                                }
+                                return;
+                            }
+                        }
+                    }
 
                     // Handle Unity 7 SSD titlebar / button / border clicks first.
                     if let Some((window, hit)) = self.decoration_under(pos) {

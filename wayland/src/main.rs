@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Input, grabs and protocol handling adapted from Smithay Smallvil (LICENSE.smithay).
 mod decorations;
+#[cfg(feature = "drm")]
+mod drm;
 mod grabs;
 mod handlers;
 mod input;
@@ -41,6 +43,7 @@ fn spawn_client(
     socket: &std::ffi::OsStr,
     x_display: Option<u32>,
     ipc_path: Option<&std::path::Path>,
+    backdrop_path: Option<&std::path::Path>,
 ) -> Result<Child> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -55,6 +58,9 @@ fn spawn_client(
     if let Some(ipc) = ipc_path {
         cmd.env("UNITY_WAYLAND_IPC", ipc);
     }
+    if let Some(backdrop) = backdrop_path {
+        cmd.env("UNITY_WAYLAND_BACKDROP", backdrop);
+    }
     Ok(cmd.spawn()?)
 }
 
@@ -64,11 +70,18 @@ fn main() -> Result {
         .next()
         .ok_or("Expected --unity, --session, --test or -- COMMAND")?;
     let is_test = mode == "--test";
-    let is_session = mode == "--session";
+    let is_drm_flag = mode == "--drm";
+    let is_session = mode == "--session" || is_drm_flag;
     let is_unity = mode == "--unity";
     let is_exec = mode == "--";
     if !(is_test || is_session || is_unity || is_exec) {
-        return Err("Unknown mode. Expected --unity, --session, --test or -- COMMAND".into());
+        return Err("Unknown mode. Expected --unity, --session, --drm, --test or -- COMMAND".into());
+    }
+    let use_drm = is_drm_flag
+        || (is_session && env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("DISPLAY").is_none());
+    #[cfg(not(feature = "drm"))]
+    if use_drm {
+        return Err("Bare-metal TTY/DRM backend requires building unity-wayland with `--features drm`".into());
     }
 
     let mut event_loop: EventLoop<'static, Unity> = EventLoop::try_new()?;
@@ -77,6 +90,7 @@ fn main() -> Result {
     let mut output = winit::OutputWindow::new(&mut event_loop, &mut state, is_session)?;
     let socket = state.socket_name.clone();
     let ipc_path = state.ipc.as_ref().map(|s| s.socket_path().to_path_buf());
+    let backdrop_path = is_session.then(|| state.backdrop_path.clone());
 
     let mut pending_session_cmd: Option<(OsString, Vec<OsString>)> = None;
     let mut process: Option<Process> = None;
@@ -90,6 +104,7 @@ fn main() -> Result {
             &socket,
             None,
             ipc_path.as_deref(),
+            backdrop_path.as_deref(),
         )?));
     } else if is_unity || is_test {
         process = Some(Process(preview::start(&socket, output.size())?));
@@ -169,6 +184,7 @@ fn main() -> Result {
                         &socket,
                         Some(display_num),
                         ipc_path.as_deref(),
+                        backdrop_path.as_deref(),
                     )?));
                 }
             } else if pending_session_cmd.is_some() && started.elapsed() >= Duration::from_secs(5) {
@@ -179,6 +195,7 @@ fn main() -> Result {
                         &socket,
                         None,
                         ipc_path.as_deref(),
+                        backdrop_path.as_deref(),
                     )?));
                 }
             }

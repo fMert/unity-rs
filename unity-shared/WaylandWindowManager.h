@@ -40,6 +40,7 @@ public:
   bool IsConnected() const;
   bool Refresh();
   void SetWorkArea(nux::Geometry const& rect);
+  void SetShellRaised(bool raised);
 
   Window GetActiveWindow() const override;
   std::vector<Window> GetWindowsInStackingOrder() const override;
@@ -132,6 +133,7 @@ public:
   std::string GetWindowName(Window window_id) const override;
   std::string GetWindowAppId(Window window_id) const;
   std::string GetWindowKind(Window window_id) const;
+  bool GetWindowAppMenu(Window window_id, std::string& service, std::string& path) const;
   bool IsOnscreenKeyboard(Window window_id) const override { return false; }
 
   std::string GetStringProperty(Window, Atom) const override { return ""; }
@@ -142,6 +144,9 @@ public:
 
   sigc::signal<void, Window, std::string const&> window_title_changed;
   sigc::signal<void, Window, std::string const&> window_app_id_changed;
+  sigc::signal<void, Window, std::string const&, std::string const&> window_appmenu_changed;
+  sigc::signal<void, int, int, uint32_t> backdrop_updated;
+  sigc::signal<void, std::string const&> shell_action_requested;
 
 protected:
   void AddProperties(debug::IntrospectionData& introspection) override;
@@ -153,6 +158,8 @@ private:
     std::string kind;
     std::string app_id;
     std::string title;
+    std::string appmenu_service;
+    std::string appmenu_path;
     nux::Geometry geo;
     nux::Geometry saved_geo;
     bool active = false;

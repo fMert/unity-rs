@@ -56,7 +56,10 @@ void PointerBarrierWrapper::ConstructBarrier()
   if (active)
     return;
 
-  Display *dpy = nux::GetGraphicsDisplay()->GetX11Display();
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  Display *dpy = gfx_dpy ? gfx_dpy->GetX11Display() : nullptr;
+  if (!dpy)
+    return;
 
   barrier_ = XFixesCreatePointerBarrier(dpy,
                                         DefaultRootWindow(dpy),
@@ -75,13 +78,21 @@ void PointerBarrierWrapper::DestroyBarrier()
 
   active = false;
 
-  Display *dpy = nux::GetGraphicsDisplay()->GetX11Display();
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  Display *dpy = gfx_dpy ? gfx_dpy->GetX11Display() : nullptr;
+  if (!dpy)
+    return;
+
   XFixesDestroyPointerBarrier(dpy, barrier_);
 }
 
 void PointerBarrierWrapper::ReleaseBarrier(int event_id)
 {
-  Display *dpy = nux::GetGraphicsDisplay()->GetX11Display();
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  Display *dpy = gfx_dpy ? gfx_dpy->GetX11Display() : nullptr;
+  if (!dpy)
+    return;
+
   XIBarrierReleasePointer(dpy, current_device_, barrier_, event_id);
 }
 

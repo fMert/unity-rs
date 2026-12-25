@@ -35,9 +35,14 @@ target_link_libraries (unity-standalone
 add_executable (unity-wayland-shell WaylandShell.cpp)
 target_link_libraries (unity-wayland-shell
                        dash-lib
+                       hud-lib
+                       switcher-lib
                        launcher-lib
                        panel-lib
+                       shutdown-lib
                        unity-shared
                        unity-shared-wayland
                        unity-shared-wayland-factory
                        ${COMPIZ_LIB})
+
+install (TARGETS unity-wayland-shell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

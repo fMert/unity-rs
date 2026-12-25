@@ -1,6 +1,8 @@
 etc/compizconfig
 etc/pam.d
 usr/bin/unity
+usr/bin/unity-wayland-session
+usr/bin/unity-wayland-shell
 usr/lib/*/compiz/libunity*.so
 usr/lib/*/unity/unity-active-plugins-safety-check
 usr/lib/*/unity/compiz-config-profile-setter
@@ -11,4 +13,4 @@ usr/share/man/*/unity.1
 usr/share/compiz
 usr/share/compizconfig
 usr/share/locale
-usr/share/upstart/systemd-session/upstart/unity7.override
+usr/share/wayland-sessions/unity-wayland.desktop

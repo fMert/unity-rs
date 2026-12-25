@@ -84,7 +84,9 @@ EdgeBarrierController::Impl::Impl(EdgeBarrierController *parent)
 
 EdgeBarrierController::Impl::~Impl()
 {
-  nux::GetGraphicsDisplay()->RemoveEventFilter(this);
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  if (gfx_dpy && gfx_dpy->GetX11Display())
+    gfx_dpy->RemoveEventFilter(this);
 }
 
 void EdgeBarrierController::Impl::ResetBarriers()
@@ -149,6 +151,10 @@ void EdgeBarrierController::Impl::ResizeBarrierList(std::vector<nux::Geometry> c
 void EdgeBarrierController::Impl::SetupBarriers(std::vector<nux::Geometry> const& layout)
 {
   if (parent_->force_disable())
+    return;
+
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  if (!gfx_dpy || !gfx_dpy->GetX11Display())
     return;
 
   size_t monitors_size = layout.size();

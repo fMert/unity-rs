@@ -5,6 +5,7 @@
 use crate::{decorations, Result as AppResult, Unity};
 use smithay::{
     backend::{
+        allocator::Fourcc,
         renderer::{
             damage::OutputDamageTracker,
             element::{
@@ -14,7 +15,7 @@ use smithay::{
                 AsRenderElements, Kind,
             },
             gles::GlesRenderer,
-            ImportDma,
+            ExportMem, ImportDma,
         },
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
@@ -25,10 +26,11 @@ use smithay::{
         calloop::EventLoop,
         winit::{dpi::PhysicalSize, window::Window},
     },
-    utils::{Physical, Scale, Size, Transform},
+    utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Size, Transform},
     wayland::{compositor::with_states, shell::wlr_layer::Layer},
 };
-use std::time::Duration;
+use std::io::Write as _;
+use std::time::{Duration, Instant};
 
 render_elements! {
     pub UnityRenderElement<=GlesRenderer>;
@@ -270,8 +272,57 @@ impl OutputWindow {
             )?;
         }
 
+        // Queue async PBO readback of the live desktop framebuffer BEFORE swap,
+        // then map it AFTER submit() so map_texture()'s surfaceless make_current()
+        // never detaches the window EGLSurface prior to eglSwapBuffers().
+        let backdrop_mapping = if state.ssd_enabled
+            && !state.session_locked
+            && !state.shell_raised
+            && state.has_ipc_subscribers()
+            && state
+                .last_backdrop_export
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            let region: Rectangle<i32, BufferCoord> =
+                Rectangle::from_size((size.w, size.h).into());
+            renderer
+                .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
+                .ok()
+        } else {
+            None
+        };
+
         drop(fb);
         self.backend.submit(None)?;
+
+        if let Some(mapping) = backdrop_mapping {
+            if let Ok(pixels) = self.backend.renderer().map_texture(&mapping) {
+                let expected_len = (size.w as usize)
+                    .saturating_mul(size.h as usize)
+                    .saturating_mul(4);
+                if pixels.len() >= expected_len {
+                    let next_gen = state.backdrop_gen.wrapping_add(1).max(1);
+                    let tmp_path = state.backdrop_path.with_extension("rgba.tmp");
+                    if let Ok(mut file) = std::fs::File::create(&tmp_path) {
+                        let mut header = [0u8; 16];
+                        header[0..4].copy_from_slice(&0x554E_4244u32.to_le_bytes()); // "UNBD"
+                        header[4..8].copy_from_slice(&(size.w as u32).to_le_bytes());
+                        header[8..12].copy_from_slice(&(size.h as u32).to_le_bytes());
+                        header[12..16].copy_from_slice(&next_gen.to_le_bytes());
+                        if file.write_all(&header).is_ok()
+                            && file.write_all(&pixels[..expected_len]).is_ok()
+                            && std::fs::rename(&tmp_path, &state.backdrop_path).is_ok()
+                        {
+                            state.backdrop_gen = next_gen;
+                            state.last_backdrop_export = Some(Instant::now());
+                            state.emit_backdrop_updated(size.w, size.h, next_gen);
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_path);
+                        }
+                    }
+                }
+            }
+        }
 
         let elapsed = state.start_time.elapsed();
         let mut visible = false;

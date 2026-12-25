@@ -91,7 +91,7 @@ impl XwmHandler for Unity {
             (out.loc, out)
         } else {
             let mut work_area = self.work_area();
-            if self.ssd_enabled && window.is_decorated() {
+            if self.ssd_enabled && !window.is_decorated() {
                 work_area.loc.y += crate::decorations::TITLEBAR_HEIGHT;
                 work_area.size.h = (work_area.size.h - crate::decorations::TITLEBAR_HEIGHT).max(1);
             }

@@ -484,7 +484,10 @@ pub fn render_window_decorations(
     let total_w = size.w + BORDER_WIDTH * 2;
     let total_h = size.h + TITLEBAR_HEIGHT + BORDER_WIDTH;
     let active = window_ext::window_is_activated(window);
-    let title = window_ext::window_title(window);
+    let mut title = window_ext::window_title(window);
+    if title.is_empty() {
+        title = window_ext::window_app_id(window);
+    }
 
     let meta = window_ext::WindowMeta::get_or_init(window);
     let mut guard = meta.inner.lock().unwrap();
@@ -590,5 +593,17 @@ mod tests {
         let (r, g, b, a) = (pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
         assert_eq!(a, 255);
         assert!(r > 200 && g < 120 && b < 70, "expected Unity orange, got ({r},{g},{b})");
+        if load_title_font().is_some() {
+            let mut text_pixels = 0usize;
+            for y in 4..(TITLEBAR_HEIGHT - 4) {
+                for x in TITLE_LEFT_X..280 {
+                    let i = (y as usize * 400 + x as usize) * 4;
+                    if pixels[i] > 140 && pixels[i + 1] > 140 && pixels[i + 2] > 130 {
+                        text_pixels += 1;
+                    }
+                }
+            }
+            assert!(text_pixels > 40, "expected bright titlebar glyph pixels, got {text_pixels}");
+        }
     }
 }

@@ -6,5 +6,131 @@ export XDG_SESSION_TYPE=wayland
 export MOZ_ENABLE_WAYLAND=1
 export QT_QPA_PLATFORM="wayland;xcb"
 export GDK_BACKEND="wayland,x11"
+export ELECTRON_OZONE_PLATFORM_HINT=auto
 
-exec unity-wayland --session "$@"
+find_service() {
+    name="$1"
+    subdir="${2:-}"
+
+    if found=$(command -v "$name" 2>/dev/null); then
+        printf '%s\n' "$found"
+        return 0
+    fi
+
+    if [ -n "$subdir" ]; then
+        for candidate in \
+            "/usr/libexec/$subdir/$name" \
+            "/usr/libexec/$name" \
+            /usr/lib/*/"$subdir/$name" \
+            /usr/lib/*/"$name" \
+            "/usr/lib/$subdir/$name" \
+            "/usr/lib/$name"
+        do
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    else
+        for candidate in \
+            "/usr/libexec/$name" \
+            /usr/lib/*/"$name" \
+            "/usr/lib/$name"
+        do
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
+
+    return 1
+}
+
+CHILD_PIDS=""
+SHELL_PID=""
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    if [ -n "${SHELL_PID:-}" ]; then
+        kill "$SHELL_PID" 2>/dev/null || true
+    fi
+    if [ -n "${CHILD_PIDS:-}" ]; then
+        # shellcheck disable=SC2086
+        kill $CHILD_PIDS 2>/dev/null || true
+        # shellcheck disable=SC2086
+        wait $CHILD_PIDS 2>/dev/null || true
+    fi
+}
+
+start_service() {
+    name="$1"
+    subdir="${2:-}"
+    bin=$(find_service "$name" "$subdir") || return 0
+    if [ -n "${DISPLAY:-}" ]; then
+        GDK_BACKEND=x11 "$bin" >/dev/null 2>&1 &
+    else
+        "$bin" >/dev/null 2>&1 &
+    fi
+    CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$!"
+}
+
+run_inner_session() {
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
+    trap 'cleanup; exit 129' HUP
+
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        dbus-update-activation-environment --systemd \
+            WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+            MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM GDK_BACKEND \
+            ELECTRON_OZONE_PLATFORM_HINT UNITY_WAYLAND_IPC \
+            >/dev/null 2>&1 || true
+    fi
+
+    start_service unity-settings-daemon unity-settings-daemon
+    start_service unity-panel-service unity
+    start_service indicator-datetime-service indicator-datetime
+    start_service indicator-sound-service indicator-sound
+    start_service indicator-power-service indicator-power
+    start_service indicator-session-service indicator-session
+    start_service notify-osd notify-osd
+    start_service hud-service hud
+    start_service unity-scope-home unity-scope-home
+
+    if scope_loader=$(find_service unity-scope-loader); then
+        "$scope_loader" applications/applications.scope applications/scopes.scope commands.scope >/dev/null 2>&1 &
+        CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$!"
+    fi
+
+    shell_bin=$(find_service unity-wayland-shell unity || true)
+    if [ -z "$shell_bin" ]; then
+        echo "unity-wayland-session: unity-wayland-shell not found" >&2
+        exit 1
+    fi
+
+    "$shell_bin" --no-window-decorations "$@" &
+    SHELL_PID=$!
+    rc=0
+    wait "$SHELL_PID" || rc=$?
+    SHELL_PID=""
+    exit "$rc"
+}
+
+if [ "${1:-}" = "--inner" ]; then
+    shift
+    run_inner_session "$@"
+fi
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    if [ "$#" -gt 0 ]; then
+        exec dbus-run-session -- unity-wayland --session "$@"
+    fi
+    exec dbus-run-session -- unity-wayland --session "$0" --inner
+fi
+
+if [ "$#" -gt 0 ]; then
+    exec unity-wayland --session "$@"
+fi
+exec unity-wayland --session "$0" --inner

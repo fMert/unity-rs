@@ -52,12 +52,6 @@ add_executable(unity-panel-service ${PANEL_SOURCES})
 target_link_libraries(unity-panel-service ${LIBS})
 install(TARGETS unity-panel-service DESTINATION ${UNITY_INSTALL_LIBDIR})
 
-configure_file(unity-panel-service.conf.in ${CMAKE_CURRENT_BINARY_DIR}/unity-panel-service.conf)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/unity-panel-service.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/upstart/sessions)
-
-configure_file(unity-panel-service-lockscreen.conf.in ${CMAKE_CURRENT_BINARY_DIR}/unity-panel-service-lockscreen.conf)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/unity-panel-service-lockscreen.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/upstart/sessions)
-
 ##
 ##  Systemd Unit Files
 ##
@@ -76,15 +70,3 @@ install( FILES
          "${CMAKE_CURRENT_BINARY_DIR}/unity-panel-service-lockscreen.service"
          "${CMAKE_CURRENT_SOURCE_DIR}/unity-screen-locked.target"
          DESTINATION "${SYSTEMD_USER_DIR}")
-
-##
-##  Upstart systemd override Job File
-##
-
-set (UPSTART_SYSTEMD_OVERRIDE_DIR "${CMAKE_INSTALL_FULL_DATADIR}/upstart/systemd-session/upstart")
-message (STATUS "${UPSTART_SYSTEMD_OVERRIDE_DIR} is the Upstart override Job File for systemd dir")
-
-install (FILES 
-		 unity-panel-service.override
-		 unity-panel-service-lockscreen.override
-         DESTINATION "${UPSTART_SYSTEMD_OVERRIDE_DIR}")

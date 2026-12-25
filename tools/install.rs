@@ -70,5 +70,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("APT could not install the Unity session".into());
     }
+    let wayland_sum = include_str!(env!("UNITY_WAYLAND_SUM")).trim();
+    if !wayland_sum.is_empty() && Path::new("unity-wayland").is_file() {
+        let mut wcheck = Command::new("/usr/bin/sha256sum")
+            .args(["--check", "--quiet", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(
+            &mut wcheck.stdin.take().unwrap(),
+            format!("{wayland_sum}\n").as_bytes(),
+        )?;
+        if !wcheck.wait()?.success() {
+            return Err("Wayland compositor binary verification failed".into());
+        }
+        if !simulate {
+            if !Command::new("/usr/bin/sudo")
+                .args([
+                    "/usr/bin/install",
+                    "-m",
+                    "0755",
+                    "unity-wayland",
+                    "/usr/bin/unity-wayland",
+                ])
+                .status()?
+                .success()
+            {
+                return Err("Could not install /usr/bin/unity-wayland".into());
+            }
+        }
+    }
     Ok(())
 }

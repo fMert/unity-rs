@@ -64,7 +64,7 @@ use smithay::{
     },
     xwayland::{X11Surface, X11Wm},
 };
-use std::{collections::HashMap, env, ffi::OsString, sync::Arc, time::Instant};
+use std::{collections::HashMap, env, ffi::OsString, path::PathBuf, sync::Arc, time::Instant};
 
 pub const WORKSPACE_COLS: u8 = 2;
 pub const WORKSPACE_ROWS: u8 = 2;
@@ -143,7 +143,14 @@ pub struct Unity {
     pub ipc: Option<IpcServer>,
     pub handle_shortcuts: bool,
     pub ssd_enabled: bool,
+    pub shell_raised: bool,
+    pub backdrop_path: PathBuf,
+    pub backdrop_gen: u32,
+    pub last_backdrop_export: Option<Instant>,
     pub last_titlebar_click: Option<(u64, Instant)>,
+    pub super_pressed_alone: bool,
+    pub alt_pressed_alone: bool,
+    pub super_press_time: Option<Instant>,
 }
 
 impl Unity {
@@ -190,7 +197,14 @@ impl Unity {
         let xdg_foreign_state = XdgForeignState::new::<Self>(&dh);
         let xdg_toplevel_icon_state = XdgToplevelIconManager::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
+        crate::handlers::appmenu::AppMenuManagerState::init(&dh);
         let popups = PopupManager::default();
+
+        let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let backdrop_path =
+            runtime_dir.join(format!("unity-wayland-backdrop-{}.rgba", std::process::id()));
 
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "unity-seat0");
         Self::init_keyboard(&mut seat, test_mode)?;
@@ -268,7 +282,14 @@ impl Unity {
             ipc,
             handle_shortcuts,
             ssd_enabled: handle_shortcuts,
+            shell_raised: false,
+            backdrop_path,
+            backdrop_gen: 0,
+            last_backdrop_export: None,
             last_titlebar_click: None,
+            super_pressed_alone: false,
+            alt_pressed_alone: false,
+            super_press_time: None,
         })
     }
 
@@ -417,15 +438,59 @@ impl Unity {
             .cloned()
     }
 
-    /// Focus, activate, and raise `target` (or clear focus if `None`), keeping
-    /// activation states synchronized across all Wayland and XWayland windows.
+    pub fn is_shell_window(window: &Window) -> bool {
+        window_ext::window_app_id(window) == "unity-wayland-shell"
+            || window_ext::window_title(window) == "unity-wayland-shell"
+    }
+
+    /// Raise the Unity 7 shell overlay (Dash/HUD/Shortcuts) above all windows, or lower it
+    /// back beneath normal application windows while keeping Launcher & Panel visible.
+    pub fn set_shell_raised(&mut self, raised: bool) {
+        self.shell_raised = raised;
+        let shell = self
+            .space
+            .elements()
+            .find(|w| Self::is_shell_window(w))
+            .cloned();
+        let Some(shell) = shell else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        if raised {
+            self.space.raise_element(&shell, true);
+            if let Some(xwm) = self.xwm.as_mut() {
+                if let Some(x11) = shell.x11_surface() {
+                    let _ = xwm.raise_window(x11);
+                }
+            }
+            let surface = window_ext::window_wl_surface(&shell);
+            if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, surface, serial);
+            }
+        } else {
+            // Keep shell at the bottom of the stack beneath normal windows.
+            let loc = self.space.element_location(&shell).unwrap_or_default();
+            let others: Vec<Window> = self
+                .space
+                .elements()
+                .filter(|w| !Self::is_shell_window(w))
+                .cloned()
+                .collect();
+            self.space.map_element(shell, loc, false);
+            for other in others {
+                self.space.raise_element(&other, false);
+            }
+            self.refocus_top_window();
+        }
+        self.dirty = true;
+    }
+
     pub fn focus_window(&mut self, target: Option<Window>, serial: Serial) {
         let target_id = target.as_ref().map(window_ext::window_id);
         let mut raised_x11 = None;
         if let Some(ref win) = target {
-            let is_shell = window_ext::window_app_id(win) == "unity-wayland-shell"
-                || window_ext::window_title(win) == "unity-wayland-shell";
-            if !window_ext::window_is_override_redirect(win) && !is_shell {
+            let is_shell = Self::is_shell_window(win);
+            if !window_ext::window_is_override_redirect(win) && (!is_shell || self.shell_raised) {
                 self.space.raise_element(win, true);
                 if let Some(x11) = win.x11_surface() {
                     raised_x11 = Some(x11.clone());
@@ -456,7 +521,7 @@ impl Unity {
             .space
             .elements()
             .rev()
-            .find(|w| !window_ext::window_is_override_redirect(w))
+            .find(|w| !window_ext::window_is_override_redirect(w) && !Self::is_shell_window(w))
             .cloned();
         let serial = SERIAL_COUNTER.next_serial();
         self.focus_window(top, serial);
@@ -801,6 +866,13 @@ impl Unity {
             }
         }
         None
+    }
+}
+
+impl Drop for Unity {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.backdrop_path);
+        let _ = std::fs::remove_file(self.backdrop_path.with_extension("rgba.tmp"));
     }
 }
 

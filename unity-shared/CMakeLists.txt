@@ -145,6 +145,7 @@ endif()
 set (UNITY_SHARED_WAYLAND_SOURCES
      WaylandWindowManager.cpp
      WaylandApplicationManager.cpp
+     WaylandAppMenuBridge.cpp
      )
 add_library (unity-shared-wayland STATIC ${UNITY_SHARED_WAYLAND_SOURCES})
 target_link_libraries (unity-shared-wayland ${LIBS})

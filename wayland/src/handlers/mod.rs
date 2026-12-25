@@ -2,6 +2,7 @@
 //! Wayland protocol handler delegations (seat, selections, decorations, layer-shell,
 //! fractional scale, viewporter, activation, cursor shape, and XWayland bridge).
 
+pub mod appmenu;
 mod compositor;
 mod protocols;
 mod xdg_shell;

@@ -454,6 +454,16 @@ fn bundle() -> Result {
         hash.arg(Path::new("pool").join(name));
     }
     run(hash.current_dir(dir).stdout(fs::File::create(&sums)?))?;
+    let wayland_sum_file = dir.join("WAYLAND.sha256");
+    if let Ok(bin_path) = wayland::compositor_release() {
+        fs::copy(&bin_path, dir.join("unity-wayland"))?;
+        run(Command::new("sha256sum")
+            .arg("unity-wayland")
+            .current_dir(dir)
+            .stdout(fs::File::create(&wayland_sum_file)?))?;
+    } else {
+        fs::write(&wayland_sum_file, "")?;
+    }
     run(Command::new("rustc")
         .args([
             "--edition=2021",
@@ -465,7 +475,8 @@ fn bundle() -> Result {
             "-o",
         ])
         .arg(dir.join("install"))
-        .env("UNITY_SUMS", sums.canonicalize()?))?;
+        .env("UNITY_SUMS", sums.canonicalize()?)
+        .env("UNITY_WAYLAND_SUM", wayland_sum_file.canonicalize()?))?;
     test_bundle()?;
     let archive = format!("{DIST}.tar");
     let tmp = format!("{archive}.part");

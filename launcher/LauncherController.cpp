@@ -1183,15 +1183,50 @@ void Controller::HandleLauncherKeyRelease(bool was_tap, int when)
 
 bool Controller::HandleLauncherKeyEvent(unsigned long key_state, unsigned int key_sym, Time timestamp)
 {
-  Display* display = nux::GetGraphicsDisplay()->GetX11Display();
-  // Turn the key_sym back to a keycode, this turns keypad key_sym to the correct top row key_code
-  unsigned int key_code = XKeysymToKeycode(display, key_sym);
+  auto* gfx_dpy = nux::GetGraphicsDisplay();
+  Display* display = gfx_dpy ? gfx_dpy->GetX11Display() : nullptr;
+
+  unsigned int key_code = 0;
+  unsigned int normalized_sym = 0;
+
+  if (display)
+  {
+    // Turn the key_sym back to a keycode, this turns keypad key_sym to the correct top row key_code
+    key_code = XKeysymToKeycode(display, key_sym);
+  }
+  else
+  {
+    if (key_sym >= NUX_VK_NUMPAD0 && key_sym <= NUX_VK_NUMPAD9)
+      normalized_sym = '0' + (key_sym - NUX_VK_NUMPAD0);
+    else if (key_sym >= NUX_VK_0 && key_sym <= NUX_VK_9)
+      normalized_sym = '0' + (key_sym - NUX_VK_0);
+    else if (key_sym >= '0' && key_sym <= '9')
+      normalized_sym = key_sym;
+    else if (key_sym >= 'A' && key_sym <= 'Z')
+      normalized_sym = (key_sym - 'A') + 'a';
+    else
+      normalized_sym = key_sym;
+
+    if (!normalized_sym)
+      return false;
+  }
 
   // Shortcut to start launcher icons. Only relies on Keycode, ignore modifier
   for (auto const& icon : *pimpl->model_)
   {
-    unsigned int shortcut_code = XKeysymToKeycode(display, icon->GetShortcut());
-    if (shortcut_code == key_code)
+    bool matched = false;
+    if (display)
+    {
+      unsigned int shortcut_code = XKeysymToKeycode(display, icon->GetShortcut());
+      matched = (shortcut_code == key_code);
+    }
+    else
+    {
+      guint64 shortcut = icon->GetShortcut();
+      matched = (shortcut != 0 && shortcut == normalized_sym);
+    }
+
+    if (matched)
     {
       if ((key_state & nux::KEY_MODIFIER_SHIFT) &&
           icon->GetIconType() == AbstractLauncherIcon::IconType::APPLICATION)

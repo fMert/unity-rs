@@ -57,7 +57,8 @@ PanelTray::PanelTray(int monitor)
   gtk_widget_set_app_paintable(window_, TRUE);
   draw_signal_.Connect(window_, "draw", sigc::mem_fun(this, &PanelTray::OnTrayDraw));
 
-  if (!g_getenv("UNITY_PANEL_TRAY_DISABLE"))
+  if (!g_getenv("UNITY_PANEL_TRAY_DISABLE") &&
+      GDK_IS_X11_DISPLAY(gdk_display_get_default()))
   {
     tray_ = na_tray_new_for_screen(gdk_screen_get_default(),
                                    GTK_ORIENTATION_HORIZONTAL,
@@ -90,6 +91,9 @@ PanelTray::~PanelTray()
 Window PanelTray::xid()
 {
   if (!window_ || !gtk_widget_get_realized(window_))
+    return 0;
+
+  if (!GDK_IS_X11_DISPLAY(gdk_display_get_default()))
     return 0;
 
   return gdk_x11_window_get_xid(gtk_widget_get_window(window_));
