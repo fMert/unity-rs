@@ -143,8 +143,30 @@ impl Dispatch<GtkSurface1, WlSurface> for Unity {
                     _ => {}
                 }
             }
-            gtk_surface1::Request::SetDbusProperties { .. }
-            | gtk_surface1::Request::SetModal
+            gtk_surface1::Request::SetDbusProperties {
+                application_id,
+                app_menu_path,
+                menubar_path,
+                window_object_path,
+                unique_bus_name,
+                ..
+            } => {
+                if let Some(win) = state.find_window_by_surface(surface) {
+                    let bus = unique_bus_name
+                        .filter(|s| !s.is_empty())
+                        .or(application_id)
+                        .unwrap_or_default();
+                    window_ext::window_set_gtk_dbus(
+                        &win,
+                        bus,
+                        menubar_path.unwrap_or_default(),
+                        app_menu_path.unwrap_or_default(),
+                        window_object_path.unwrap_or_default(),
+                    );
+                    state.dirty = true;
+                }
+            }
+            gtk_surface1::Request::SetModal
             | gtk_surface1::Request::UnsetModal
             | gtk_surface1::Request::Release => {}
         }

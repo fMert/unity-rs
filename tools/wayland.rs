@@ -243,12 +243,6 @@ pub fn preview(mode: Mode) -> Result {
                 }
             }
         }
-        let shell_bin = Path::new(".unity/packages/unity/obj-x86_64-linux-gnu/unity-standalone/unity-wayland-shell");
-        if mode == Mode::Session && shell_bin.is_file() {
-            cmd.arg("--ro-bind")
-                .arg(shell_bin)
-                .arg("/run/unity-wayland-shell");
-        }
         cmd.arg("--ro-bind").arg(socket).args([
             "/run/parent",
             "--setenv",
@@ -259,44 +253,30 @@ pub fn preview(mode: Mode) -> Result {
             "unity-wayland",
         ]);
         if mode == Mode::Session {
-            if shell_bin.is_file() {
-                cmd.args([
-                    "--session",
-                    "sh",
-                    "-ec",
-                    r#"
-                        export XDG_CURRENT_DESKTOP=Unity:UnityWayland GTK_CSD=0
-                        gtk_xdg_dir="/usr/share/unity-wayland/xdg-config"
-                        if [ ! -f "$gtk_xdg_dir/gtk-3.0/settings.ini" ]; then
-                            gtk_xdg_dir="${XDG_RUNTIME_DIR:-/tmp}/unity-wayland-xdg-config"
-                            for gtk_dir in gtk-3.0 gtk-4.0; do
-                                mkdir -p "$gtk_xdg_dir/$gtk_dir"
-                                printf '[Settings]\ngtk-decoration-layout=close,minimize,maximize:\ngtk-shell-shows-menubar=1\ngtk-shell-shows-app-menu=1\n' > "$gtk_xdg_dir/$gtk_dir/settings.ini"
-                            done
-                        fi
-                        export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}:$gtk_xdg_dir"
-                        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-                            dbus-update-activation-environment \
-                                WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_CONFIG_DIRS GTK_CSD \
-                                >/dev/null 2>&1 || true
-                        fi
-                        for svc in \
-                            /usr/lib/x86_64-linux-gnu/unity/unity-panel-service \
-                            /usr/lib/x86_64-linux-gnu/indicator-datetime/indicator-datetime-service \
-                            /usr/lib/x86_64-linux-gnu/indicator-sound/indicator-sound-service \
-                            /usr/lib/x86_64-linux-gnu/indicator-power/indicator-power-service \
-                            /usr/lib/x86_64-linux-gnu/indicator-session/indicator-session-service \
-                            /usr/lib/x86_64-linux-gnu/unity-scope-home/unity-scope-home \
-                            /usr/libexec/notify-osd; do
-                            [ -x "$svc" ] && GDK_BACKEND=x11 "$svc" >/dev/null 2>&1 &
+            cmd.args([
+                "--session",
+                "sh",
+                "-ec",
+                r#"
+                    export XDG_CURRENT_DESKTOP=Unity:UnityWayland GTK_CSD=0
+                    gtk_xdg_dir="/usr/share/unity-wayland/xdg-config"
+                    if [ ! -f "$gtk_xdg_dir/gtk-3.0/settings.ini" ]; then
+                        gtk_xdg_dir="${XDG_RUNTIME_DIR:-/tmp}/unity-wayland-xdg-config"
+                        for gtk_dir in gtk-3.0 gtk-4.0; do
+                            mkdir -p "$gtk_xdg_dir/$gtk_dir"
+                            printf '[Settings]\ngtk-decoration-layout=close,minimize,maximize:\ngtk-shell-shows-menubar=1\ngtk-shell-shows-app-menu=1\n' > "$gtk_xdg_dir/$gtk_dir/settings.ini"
                         done
-                        [ -x /usr/bin/unity-scope-loader ] && /usr/bin/unity-scope-loader applications/applications.scope applications/scopes.scope commands.scope >/dev/null 2>&1 &
-                        exec /run/unity-wayland-shell --no-window-decorations
-                    "#,
-                ]);
-            } else {
-                cmd.arg("--session");
-            }
+                    fi
+                    export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}:$gtk_xdg_dir"
+                    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+                        dbus-update-activation-environment \
+                            WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_CONFIG_DIRS GTK_CSD \
+                            >/dev/null 2>&1 || true
+                    fi
+                    [ -x /usr/libexec/notify-osd ] && /usr/libexec/notify-osd >/dev/null 2>&1 &
+                    while kill -0 "$PPID" 2>/dev/null; do sleep 2; done
+                "#,
+            ]);
         } else {
             cmd.arg("--unity");
         }

@@ -7,7 +7,7 @@
 
 #![cfg(feature = "drm")]
 
-use crate::{decorations, overview, winit::UnityRenderElement, Result as AppResult, Unity};
+use crate::{blur::BlurPipeline, decorations, overview, winit::UnityRenderElement, Result as AppResult, Unity};
 use smithay::{
     backend::{
         allocator::{
@@ -24,6 +24,7 @@ use smithay::{
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             element::{
+                memory::MemoryRenderBufferRenderElement,
                 surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
                 AsRenderElements, Kind,
             },
@@ -81,6 +82,7 @@ struct GpuDevice {
     drm: DrmDevice,
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
+    blur: BlurPipeline,
     surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
     registration_token: RegistrationToken,
 }
@@ -252,8 +254,15 @@ impl DrmBackend {
                 }
 
                 let scale = Scale::from(output.current_scale().fractional_scale());
-                let (elements, clear_color, output_visible) =
-                    build_output_elements(&mut gpu.renderer, state, output, output_geo.loc, scale);
+                let (elements, clear_color, output_visible) = build_output_elements(
+                    &mut gpu.renderer,
+                    &mut gpu.blur,
+                    state,
+                    output,
+                    output_geo.loc,
+                    output_geo.size,
+                    scale,
+                );
                 any_visible |= output_visible;
 
                 match surface
@@ -435,6 +444,7 @@ impl DrmInner {
             drm,
             gbm,
             renderer,
+            blur: BlurPipeline::new(),
             surfaces: HashMap::new(),
             registration_token,
         };
@@ -737,9 +747,11 @@ fn vt_switch_target(state: &Unity, keycode: Keycode) -> Option<i32> {
 
 fn build_output_elements(
     renderer: &mut GlesRenderer,
-    state: &Unity,
+    blur: &mut BlurPipeline,
+    state: &mut Unity,
     output: &Output,
     output_loc: Point<i32, smithay::utils::Logical>,
+    output_size: smithay::utils::Size<i32, smithay::utils::Logical>,
     scale: Scale<f64>,
 ) -> (Vec<UnityRenderElement>, [f32; 4], bool) {
     let mut cursor_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
@@ -787,29 +799,7 @@ fn build_output_elements(
         return (elements, [0.0, 0.0, 0.0, 1.0], visible);
     }
 
-    if state.ssd_enabled && state.overview.is_some() {
-        let mut elements: Vec<UnityRenderElement> = cursor_elements
-            .into_iter()
-            .map(UnityRenderElement::from)
-            .collect();
-        elements.extend(overview::render_overview(renderer, state, scale));
-        for window in state.space.elements().rev() {
-            if Unity::is_shell_window(window) {
-                let win_loc = state.space.element_location(window).unwrap_or_default();
-                let rel_loc = win_loc - output_loc;
-                let render_loc = (rel_loc - window.geometry().loc).to_physical_precise_round(scale);
-                elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
-            }
-        }
-        return (elements, [0.18, 0.04, 0.14, 1.0], true);
-    }
-
-    // Full z-ordered scene in front-to-back order:
-    // Cursor -> Overlay/Top layers -> Windows + Unity 7 SSD -> Bottom/Background layers.
-    let mut elements: Vec<UnityRenderElement> = cursor_elements
-        .into_iter()
-        .map(UnityRenderElement::from)
-        .collect();
+    let mut desktop_elements: Vec<UnityRenderElement> = Vec::new();
     let mut visible = false;
 
     {
@@ -819,30 +809,39 @@ fn build_output_elements(
                 if let Some(geo) = layer_map.layer_geometry(layer) {
                     visible |= geo.size.w > 0;
                     let loc = geo.loc.to_physical_precise_round(scale);
-                    elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
+                    desktop_elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
                 }
             }
         }
     }
 
-    let hovered = state.decoration_under(state.pointer_location)
-        .map(|(w, hit)| (crate::window_ext::window_id(&w), hit));
-    for window in state.space.elements().rev() {
-        let win_loc = state.space.element_location(window).unwrap_or_default();
-        let rel_loc = win_loc - output_loc;
-        let render_loc = (rel_loc - window.geometry().loc).to_physical_precise_round(scale);
-        visible |= window.geometry().size.w > 0;
-        elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
-        if state.ssd_enabled {
-            for deco in decorations::render_window_decorations(
-                renderer,
-                window,
-                rel_loc,
-                scale,
-                state,
-                hovered,
-            ) {
-                elements.push(UnityRenderElement::from(deco));
+    if state.ssd_enabled && state.overview.is_some() {
+        visible = true;
+        desktop_elements.extend(overview::render_overview(renderer, state, scale));
+    } else {
+        let hovered = state
+            .decoration_under(state.pointer_location)
+            .map(|(w, hit)| (crate::window_ext::window_id(&w), hit));
+        for window in state.space.elements().rev() {
+            if Unity::is_shell_window(window) {
+                continue;
+            }
+            let win_loc = state.space.element_location(window).unwrap_or_default();
+            let rel_loc = win_loc - output_loc;
+            let render_loc = (rel_loc - window.geometry().loc).to_physical_precise_round(scale);
+            visible |= window.geometry().size.w > 0;
+            desktop_elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
+            if state.ssd_enabled {
+                for deco in decorations::render_window_decorations(
+                    renderer,
+                    window,
+                    rel_loc,
+                    scale,
+                    state,
+                    hovered,
+                ) {
+                    desktop_elements.push(UnityRenderElement::from(deco));
+                }
             }
         }
     }
@@ -854,11 +853,101 @@ fn build_output_elements(
                 if let Some(geo) = layer_map.layer_geometry(layer) {
                     visible |= geo.size.w > 0;
                     let loc = geo.loc.to_physical_precise_round(scale);
-                    elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
+                    desktop_elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
                 }
             }
         }
     }
+
+    let wp_buf = state
+        .shell
+        .as_mut()
+        .map(|sh| sh.wallpaper_buffer(output_size).clone())
+        .or_else(|| state.wallpaper.clone());
+    if let Some(buffer) = wp_buf {
+        if let Ok(bg) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (0.0, 0.0),
+            &buffer,
+            None,
+            None,
+            Some(output_size),
+            Kind::Unspecified,
+        ) {
+            desktop_elements.push(UnityRenderElement::from(bg));
+            visible = true;
+        }
+    }
+
+    let phys_size = output_size.to_physical_precise_round(scale);
+    let blurred_tex = if state.ssd_enabled && state.shell.is_some() {
+        blur.blur_elements_scaled(
+            renderer,
+            phys_size,
+            scale,
+            &desktop_elements,
+            [0.18, 0.04, 0.14, 1.0],
+            crate::blur::DEFAULT_BLUR_PASSES,
+        )
+    } else {
+        None
+    };
+
+    let mut elements: Vec<UnityRenderElement> = cursor_elements
+        .into_iter()
+        .map(UnityRenderElement::from)
+        .collect();
+
+    if state.ssd_enabled && state.shell.is_some() {
+        let snapshots = state.shell_window_snapshots();
+        let spread_active = matches!(
+            state.overview,
+            Some(overview::OverviewState {
+                kind: overview::OverviewKind::Spread { .. },
+                ..
+            })
+        );
+        let expo_active = matches!(
+            state.overview,
+            Some(overview::OverviewState {
+                kind: overview::OverviewKind::Expo,
+                ..
+            })
+        );
+        if let Some(ref mut shell) = state.shell {
+            let layers = shell.render_layer_pairs(
+                output_size,
+                &snapshots,
+                state.workspace,
+                spread_active,
+                expo_active,
+            );
+            for (rect, buf, needs_blur) in layers {
+                let phys_loc = rect.loc.to_physical_precise_round(scale);
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    phys_loc,
+                    &buf,
+                    None,
+                    None,
+                    Some(rect.size),
+                    Kind::Unspecified,
+                ) {
+                    elements.push(UnityRenderElement::from(elem));
+                    visible = true;
+                }
+                if needs_blur {
+                    if let Some(ref btex) = blurred_tex {
+                        if let Some(blur_elem) = blur.region_element(btex, phys_size, rect, scale) {
+                            elements.push(UnityRenderElement::from(blur_elem));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    elements.extend(desktop_elements);
 
     let clear_color = if state.ssd_enabled {
         [0.18, 0.04, 0.14, 1.0] // Unity Aubergine desktop backdrop

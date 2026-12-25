@@ -38,6 +38,10 @@ pub struct WindowMetaInner {
     pub workspace: (u8, u8),
     pub appmenu_service: String,
     pub appmenu_path: String,
+    pub gtk_bus_name: String,
+    pub gtk_menubar_path: String,
+    pub gtk_appmenu_path: String,
+    pub gtk_window_path: String,
     pub deco_cache: Option<CachedDeco>,
 }
 
@@ -292,6 +296,36 @@ pub fn window_set_appmenu(window: &Window, service: String, path: String) {
     if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
         g.appmenu_service = service;
         g.appmenu_path = path;
+    }
+}
+
+pub fn window_gtk_dbus(window: &Window) -> (String, String, String, String) {
+    WindowMeta::get_or_init(window)
+        .inner
+        .lock()
+        .map(|g| {
+            (
+                g.gtk_bus_name.clone(),
+                g.gtk_menubar_path.clone(),
+                g.gtk_appmenu_path.clone(),
+                g.gtk_window_path.clone(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+pub fn window_set_gtk_dbus(
+    window: &Window,
+    bus_name: String,
+    menubar_path: String,
+    appmenu_path: String,
+    window_path: String,
+) {
+    if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
+        g.gtk_bus_name = bus_name;
+        g.gtk_menubar_path = menubar_path;
+        g.gtk_appmenu_path = appmenu_path;
+        g.gtk_window_path = window_path;
     }
 }
 

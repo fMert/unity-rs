@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Input, grabs and protocol handling adapted from Smithay Smallvil (LICENSE.smithay).
+mod blur;
 mod decorations;
 #[cfg(feature = "drm")]
 mod drm;
@@ -9,6 +10,7 @@ mod input;
 mod ipc;
 mod overview;
 mod preview;
+mod shell;
 mod state;
 mod window_ext;
 mod winit;
@@ -256,9 +258,7 @@ fn main() -> Result {
 
         state.space.refresh();
         state.popups.cleanup();
-        if state.backdrop_dirty && !state.session_locked && state.has_ipc_subscribers()
-            && state.last_backdrop_export.is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
-        {
+        if state.tick_shell() {
             state.dirty = true;
         }
         if state.dirty && Instant::now() >= next_draw {

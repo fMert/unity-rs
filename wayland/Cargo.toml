@@ -20,8 +20,12 @@ drm = [
 [dependencies]
 ab_glyph = "0.2"
 bitflags = "2"
+png = "0.17"
+resvg = { version = "0.45", default-features = false }
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend", "xwayland"] }
+tiny-skia = "0.11"
 wayland-protocols-plasma = { version = "0.3", features = ["server"] }
 wayland-scanner = "0.31"
 wayland-server = "0.31"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 

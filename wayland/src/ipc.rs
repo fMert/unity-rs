@@ -365,6 +365,7 @@ impl Unity {
     }
 
     pub fn emit_shell_action(&mut self, action: &str) {
+        self.dispatch_native_shell_action(action);
         let payload = format!(
             "{{\"event\":\"shell_action\",\"action\":{}}}\n",
             json_escape(action)

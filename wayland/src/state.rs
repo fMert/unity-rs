@@ -153,12 +153,14 @@ pub struct Unity {
     pub last_backdrop_export: Option<Instant>,
     pub last_titlebar_click: Option<(u64, Instant)>,
     pub super_pressed_alone: bool,
+    pub super_press_time: Option<Instant>,
     pub alt_tap_start: Option<u32>,
     pub intercepted_keys: std::collections::HashSet<smithay::input::keyboard::Keycode>,
     pub switcher_pending: bool,
     pub button_atlas: Vec<u8>,
     pub pressed_decoration: Option<(u64, crate::decorations::DecoHit)>,
     pub overview: Option<crate::overview::OverviewState>,
+    pub shell: Option<crate::shell::UnityShell>,
 }
 
 impl Unity {
@@ -222,6 +224,12 @@ impl Unity {
         let space = Space::default();
         let socket_name = Self::init_wayland_listener(display, event_loop)?;
         let ipc = if handle_shortcuts { Some(IpcServer::bind(event_loop, &runtime_dir)?) } else { None };
+
+        let mut shell = handle_shortcuts.then(crate::shell::UnityShell::new);
+        let button_atlas = shell
+            .as_mut()
+            .and_then(|s| s.ssd_button_atlas().map(|b| b.to_vec()))
+            .unwrap_or_default();
 
         Ok(Self {
             dirty: true,
@@ -301,12 +309,14 @@ impl Unity {
             last_backdrop_export: None,
             last_titlebar_click: None,
             super_pressed_alone: false,
+            super_press_time: None,
             alt_tap_start: None,
             intercepted_keys: Default::default(),
             switcher_pending: false,
-            button_atlas: Vec::new(),
+            button_atlas,
             pressed_decoration: None,
             overview: None,
+            shell,
         })
     }
 
@@ -382,13 +392,222 @@ impl Unity {
         if let Some(override_rect) = self.work_area_override {
             return override_rect;
         }
+        let out = self.output_geometry();
+        if self.shell.is_some() {
+            let x = crate::shell::LAUNCHER_WIDTH.min(out.size.w.saturating_sub(1).max(0));
+            let y = crate::shell::PANEL_HEIGHT.min(out.size.h.saturating_sub(1).max(0));
+            return Rectangle::new(
+                (out.loc.x + x, out.loc.y + y).into(),
+                ((out.size.w - x).max(1), (out.size.h - y).max(1)).into(),
+            );
+        }
         if let Some(output) = self.space.outputs().next() {
             let zone = layer_map_for_output(output).non_exclusive_zone();
             if zone.size.w > 0 && zone.size.h > 0 {
                 return zone;
             }
         }
-        self.output_geometry()
+        out
+    }
+
+    /// Snapshot of all non-shell, non-override-redirect windows for the pure Rust Unity 7 shell.
+    pub fn shell_window_snapshots(&self) -> Vec<crate::shell::ShellWindowSnapshot> {
+        let mut out = Vec::new();
+        for w in self.all_windows() {
+            if Self::is_shell_window(w) || window_ext::window_is_override_redirect(w) {
+                continue;
+            }
+            out.push(crate::shell::ShellWindowSnapshot {
+                id: window_ext::window_id(w),
+                app_id: window_ext::window_app_id(w),
+                title: window_ext::window_title(w),
+                active: window_ext::window_is_activated(w),
+                maximized: window_ext::window_is_maximized(w),
+                fullscreen: window_ext::window_is_fullscreen(w),
+                minimized: window_ext::window_is_minimized(w),
+                workspace: window_ext::window_workspace(w),
+            });
+        }
+        out
+    }
+
+    /// Periodic tick for the pure Rust Unity 7 shell (Super-hold shortcuts + D-Bus menu/clock updates).
+    pub fn tick_shell(&mut self) -> bool {
+        if self.shell.is_none() || self.session_locked {
+            return false;
+        }
+        let mut changed = false;
+        if self.super_pressed_alone
+            && self
+                .super_press_time
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+        {
+            if let Some(ref mut shell) = self.shell {
+                if !matches!(shell.overlay(), crate::shell::ShellOverlay::Shortcuts) {
+                    shell.open_shortcuts();
+                    changed = true;
+                }
+            }
+        }
+        let snapshots = self.shell_window_snapshots();
+        let active_win = self.focused_window();
+        let active_id = active_win.as_ref().map(window_ext::window_id);
+        let active_meta = active_win.as_ref().map(|w| {
+            let app_id = window_ext::window_app_id(w);
+            let (am_svc, am_path) = window_ext::window_appmenu(w);
+            let (gtk_bus, gtk_mb, gtk_am, gtk_win) = window_ext::window_gtk_dbus(w);
+            (app_id, am_svc, am_path, gtk_bus, gtk_mb, gtk_am, gtk_win)
+        });
+        if let Some(ref mut shell) = self.shell {
+            if shell.tick(&snapshots, active_id, active_meta) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Execute a command returned by the pure Rust Unity 7 shell.
+    pub fn execute_shell_command(&mut self, cmd: crate::shell::ShellCommand) {
+        use crate::shell::ShellCommand;
+        match cmd {
+            ShellCommand::None | ShellCommand::Consumed => {}
+            ShellCommand::FocusWindow(id) => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    if window_ext::window_is_minimized(&win) {
+                        self.unminimize_window(id);
+                    }
+                    let ws = window_ext::window_workspace(&win);
+                    if ws != self.workspace {
+                        self.switch_workspace(ws.0, ws.1);
+                    }
+                    let serial = SERIAL_COUNTER.next_serial();
+                    self.focus_window(Some(win), serial);
+                }
+            }
+            ShellCommand::CloseWindow(id) => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.close_window(&win);
+                }
+            }
+            ShellCommand::MinimizeWindow(id) => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.minimize_window(&win);
+                }
+            }
+            ShellCommand::ToggleMaximizeWindow(id) => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    if window_ext::window_is_maximized(&win) {
+                        self.unmaximize_window(&win);
+                    } else {
+                        self.maximize_window(&win);
+                    }
+                }
+            }
+            ShellCommand::SpreadWindowGroup(ids) => {
+                self.enter_spread(false, Some(ids));
+            }
+            ShellCommand::ToggleExpo => {
+                self.toggle_expo();
+            }
+            ShellCommand::TerminateSpread => {
+                self.exit_overview(true);
+            }
+            ShellCommand::LaunchApp { exec, terminal } => {
+                crate::shell::apps::AppCatalog::launch_app(
+                    &exec,
+                    terminal,
+                    &self.socket_name,
+                    self.xwayland_display,
+                );
+            }
+            ShellCommand::LockSession => {
+                if let Some(ref shell) = self.shell {
+                    shell.services().trigger_power_action("lock");
+                }
+            }
+            ShellCommand::LogoutSession => {
+                self.quit = true;
+            }
+            ShellCommand::PowerAction(act) => {
+                if let Some(ref shell) = self.shell {
+                    shell.services().trigger_power_action(&act);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Dispatch a shell action name (from keyboard shortcuts or IPC) to the native Rust shell.
+    pub fn dispatch_native_shell_action(&mut self, action: &str) {
+        if self.shell.is_none() {
+            return;
+        }
+        let snapshots = self.shell_window_snapshots();
+        let mut cmd = crate::shell::ShellCommand::None;
+        if let Some(ref mut shell) = self.shell {
+            match action {
+                "super_press" => {
+                    shell.set_super_held(true);
+                }
+                "super_release" => {
+                    let was_shortcuts =
+                        matches!(shell.overlay(), crate::shell::ShellOverlay::Shortcuts);
+                    shell.set_super_held(false);
+                    if was_shortcuts {
+                        shell.close_shortcuts();
+                    } else {
+                        shell.toggle_dash();
+                    }
+                }
+                "super_cancel" => {
+                    shell.set_super_held(false);
+                    shell.close_shortcuts();
+                }
+                "alt_press" => {
+                    shell.set_alt_held(true);
+                }
+                "alt_release" => {
+                    shell.set_alt_held(false);
+                }
+                "dash" => {
+                    if self.overview.is_some() {
+                        self.overview = None;
+                    }
+                    shell.toggle_dash();
+                }
+                "hud" => {
+                    if self.overview.is_some() {
+                        self.overview = None;
+                    }
+                    shell.set_alt_held(false);
+                    shell.toggle_hud();
+                }
+                "shortcuts" => {
+                    shell.open_shortcuts();
+                }
+                "switcher" => {
+                    shell.open_switcher(&snapshots, false);
+                }
+                "switcher_prev" => {
+                    shell.open_switcher(&snapshots, true);
+                }
+                "switcher_commit" => {
+                    shell.set_alt_held(false);
+                    cmd = shell.commit_switcher(&snapshots);
+                }
+                "shutdown" | "logout" | "reboot" => {
+                    shell.open_session_dialog();
+                }
+                "close_overlays" => {
+                    shell.set_super_held(false);
+                    shell.set_alt_held(false);
+                    shell.cancel_overlay();
+                }
+                _ => {}
+            }
+        }
+        self.execute_shell_command(cmd);
+        self.dirty = true;
     }
 
     pub fn reflow_windows(&mut self) {

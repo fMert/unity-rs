@@ -48,6 +48,9 @@ enum CompositorAction {
     OverviewEscape,
     OverviewNav(NavDir),
     OverviewCommit,
+    ShellKey(u32, Option<char>),
+    LauncherSlot(usize),
+    OpenSessionDialog,
 }
 
 fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAction> {
@@ -69,6 +72,9 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
                 }
                 keysyms::KEY_s | keysyms::KEY_S if !mods.shift => {
                     return Some(CompositorAction::ToggleExpo);
+                }
+                keysyms::KEY_1..=keysyms::KEY_9 if !mods.shift => {
+                    return Some(CompositorAction::LauncherSlot((sym - keysyms::KEY_1) as usize));
                 }
                 _ => {}
             }
@@ -119,6 +125,7 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
                 return Some(CompositorAction::Tile(TileZone::BottomRight))
             }
             keysyms::KEY_KP_5 | keysyms::KEY_KP_Begin => return Some(CompositorAction::MaximizeOrRestore),
+            keysyms::KEY_Delete => return Some(CompositorAction::OpenSessionDialog),
             _ => {}
         }
     }
@@ -135,7 +142,9 @@ impl Unity {
                 }
             }
             CompositorAction::CycleFocus(reverse) => {
-                if self.has_ipc_subscribers() && self.space.elements().any(Self::is_shell_window) {
+                if self.shell.is_some()
+                    || (self.has_ipc_subscribers() && self.space.elements().any(Self::is_shell_window))
+                {
                     self.switcher_pending = true;
                     self.emit_shell_action(if reverse { "switcher_prev" } else { "switcher" });
                 } else {
@@ -194,6 +203,27 @@ impl Unity {
             }
             CompositorAction::OverviewCommit => {
                 self.overview_commit();
+            }
+            CompositorAction::ShellKey(sym, ch) => {
+                let snapshots = self.shell_window_snapshots();
+                let cmd = self
+                    .shell
+                    .as_mut()
+                    .map(|s| s.handle_key(sym, ch, &snapshots))
+                    .unwrap_or(crate::shell::ShellCommand::None);
+                self.execute_shell_command(cmd);
+            }
+            CompositorAction::LauncherSlot(slot) => {
+                let snapshots = self.shell_window_snapshots();
+                let cmd = self
+                    .shell
+                    .as_mut()
+                    .map(|s| s.activate_launcher_slot(slot, &snapshots))
+                    .unwrap_or(crate::shell::ShellCommand::None);
+                self.execute_shell_command(cmd);
+            }
+            CompositorAction::OpenSessionDialog => {
+                self.emit_shell_action("shutdown");
             }
         }
     }
@@ -334,24 +364,47 @@ impl Unity {
                             return FilterResult::Intercept(CompositorAction::Consumed);
                         }
                         if handle_shortcuts {
+                            let shell_modal = unity
+                                .shell
+                                .as_ref()
+                                .is_some_and(|s| s.has_modal_overlay());
                             if state == KeyState::Pressed {
                                 if is_super && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
                                     unity.super_pressed_alone = true;
+                                    unity.super_press_time = Some(Instant::now());
                                     shell_trigger = Some("super_press");
                                     unity.alt_tap_start = None;
                                 } else if is_alt && !modifiers.ctrl && !modifiers.logo && !modifiers.shift {
                                     unity.alt_tap_start = Some(time);
                                     shell_trigger = Some("alt_press");
                                     unity.super_pressed_alone = false;
+                                    unity.super_press_time = None;
                                 } else {
                                     if unity.super_pressed_alone {
                                         shell_trigger = Some("super_cancel");
                                     }
                                     unity.super_pressed_alone = false;
+                                    unity.super_press_time = None;
                                     unity.alt_tap_start = None;
                                 }
+                                if shell_modal && !is_super && !is_alt {
+                                    if let Some(act) = match_unity_shortcut(modifiers, sym) {
+                                        if matches!(
+                                            act,
+                                            CompositorAction::CycleFocus(_)
+                                                | CompositorAction::ToggleSpread { .. }
+                                                | CompositorAction::ToggleExpo
+                                        ) {
+                                            unity.intercepted_keys.insert(code);
+                                            return FilterResult::Intercept(act);
+                                        }
+                                    }
+                                    let ch = keysym.modified_sym().key_char().filter(|c| !c.is_control());
+                                    unity.intercepted_keys.insert(code);
+                                    return FilterResult::Intercept(CompositorAction::ShellKey(sym, ch));
+                                }
                                 if sym == keysyms::KEY_Escape
-                                    && (unity.switcher_pending || unity.shell_raised)
+                                    && (unity.switcher_pending || unity.shell_raised || shell_modal)
                                 {
                                     unity.switcher_pending = false;
                                     shell_trigger = Some("close_overlays");
@@ -375,6 +428,7 @@ impl Unity {
                                             | CompositorAction::ToggleExpo
                                     ) {
                                         unity.super_pressed_alone = false;
+                                        unity.super_press_time = None;
                                         shell_trigger = Some("super_cancel");
                                     }
                                     unity.intercepted_keys.insert(code);
@@ -384,6 +438,9 @@ impl Unity {
                                 if is_super && unity.super_pressed_alone {
                                     shell_trigger = Some("super_release");
                                     unity.super_pressed_alone = false;
+                                    unity.super_press_time = None;
+                                } else if is_super {
+                                    unity.super_press_time = None;
                                 } else if is_alt {
                                     shell_trigger = Some(if unity.switcher_pending {
                                         "switcher_commit"
@@ -425,6 +482,27 @@ impl Unity {
                 self.pointer_location = pos;
 
                 let serial = SERIAL_COUNTER.next_serial();
+                let spread_active = matches!(
+                    self.overview,
+                    Some(crate::overview::OverviewState {
+                        kind: crate::overview::OverviewKind::Spread { .. },
+                        ..
+                    })
+                );
+                let out_size = output_geo.size;
+                let shell_wants = !locked
+                    && self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
+                    let snapshots = self.shell_window_snapshots();
+                    if let Some(ref mut shell) = self.shell {
+                        shell.handle_pointer_motion(pos, out_size, &snapshots, spread_active);
+                    }
+                    self.cursor_status = CursorImageStatus::default_named();
+                    self.cursor_dirty = true;
+                }
                 let under = if locked {
                     self.lock_surfaces
                         .first()
@@ -433,9 +511,13 @@ impl Unity {
                     if self.point_in_work_area(pos) {
                         self.overview_pointer_motion(pos);
                         None
+                    } else if shell_wants {
+                        None
                     } else {
                         self.shell_surface_under(pos)
                     }
+                } else if shell_wants {
+                    None
                 } else {
                     self.surface_under(pos)
                 };
@@ -476,6 +558,27 @@ impl Unity {
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
+                let spread_active = matches!(
+                    self.overview,
+                    Some(crate::overview::OverviewState {
+                        kind: crate::overview::OverviewKind::Spread { .. },
+                        ..
+                    })
+                );
+                let out_size = output_geo.size;
+                let shell_wants = !locked
+                    && self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
+                    let snapshots = self.shell_window_snapshots();
+                    if let Some(ref mut shell) = self.shell {
+                        shell.handle_pointer_motion(pos, out_size, &snapshots, spread_active);
+                    }
+                    self.cursor_status = CursorImageStatus::default_named();
+                    self.cursor_dirty = true;
+                }
                 let under = if locked {
                     self.lock_surfaces
                         .first()
@@ -484,9 +587,13 @@ impl Unity {
                     if self.point_in_work_area(pos) {
                         self.overview_pointer_motion(pos);
                         None
+                    } else if shell_wants {
+                        None
                     } else {
                         self.shell_surface_under(pos)
                     }
+                } else if shell_wants {
+                    None
                 } else {
                     self.surface_under(pos)
                 };
@@ -513,6 +620,41 @@ impl Unity {
 
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
+                if !locked && !pointer.is_grabbed() {
+                    let pos = pointer.current_location();
+                    let out_size = self.output_geometry().size;
+                    let spread_active = matches!(
+                        self.overview,
+                        Some(crate::overview::OverviewState {
+                            kind: crate::overview::OverviewKind::Spread { .. },
+                            ..
+                        })
+                    );
+                    let shell_wants = self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                    if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
+                        let snapshots = self.shell_window_snapshots();
+                        let pressed = button_state == ButtonState::Pressed;
+                        let cmd = self
+                            .shell
+                            .as_mut()
+                            .map(|s| {
+                                s.handle_pointer_button(
+                                    pos,
+                                    button,
+                                    pressed,
+                                    out_size,
+                                    &snapshots,
+                                    spread_active,
+                                )
+                            })
+                            .unwrap_or(crate::shell::ShellCommand::None);
+                        self.execute_shell_command(cmd);
+                        return;
+                    }
+                }
                 if self.overview.is_some() && !locked {
                     let pos = pointer.current_location();
                     if self.point_in_work_area(pos) {

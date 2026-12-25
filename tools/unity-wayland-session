@@ -130,32 +130,23 @@ run_inner_session() {
     fi
 
     start_service unity-settings-daemon unity-settings-daemon
-    start_service unity-panel-service unity
-    start_service indicator-datetime-service indicator-datetime
-    start_service indicator-sound-service indicator-sound
-    start_service indicator-power-service indicator-power
-    start_service indicator-session-service indicator-session
     start_service notify-osd notify-osd
-    start_service hud-service hud
-    start_service unity-scope-home unity-scope-home
 
-    if scope_loader=$(find_service unity-scope-loader); then
-        "$scope_loader" applications/applications.scope applications/scopes.scope commands.scope >/dev/null 2>&1 &
-        CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$!"
+    # The pure Rust Unity 7 shell (Panel, Launcher, Dash, HUD, Switcher, Shortcuts,
+    # Session Dialog, Spread/Expo, 0-copy GPU blur) runs directly inside unity-wayland.
+    if [ "$#" -gt 0 ]; then
+        "$@" &
+        SHELL_PID=$!
+        rc=0
+        wait "$SHELL_PID" || rc=$?
+        SHELL_PID=""
+        exit "$rc"
     fi
-
-    shell_bin=$(find_service unity-wayland-shell unity || true)
-    if [ -z "$shell_bin" ]; then
-        echo "unity-wayland-session: unity-wayland-shell not found" >&2
-        exit 1
-    fi
-
-    "$shell_bin" --no-window-decorations "$@" &
-    SHELL_PID=$!
-    rc=0
-    wait "$SHELL_PID" || rc=$?
-    SHELL_PID=""
-    exit "$rc"
+    # Keep session helper alive until unity-wayland exits cleanly on logout/close.
+    while kill -0 "$PPID" 2>/dev/null; do
+        sleep 2
+    done
+    exit 0
 }
 
 if [ "${1:-}" = "--inner" ]; then
