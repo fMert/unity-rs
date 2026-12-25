@@ -8,8 +8,7 @@
 
 use crate::{window_ext, Unity};
 use smithay::reexports::wayland_server::{
-    protocol::wl_surface::WlSurface, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch,
-    New,
+    protocol::wl_surface::WlSurface, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 use wayland_protocols_plasma::appmenu::server::{
     org_kde_kwin_appmenu::{self, OrgKdeKwinAppmenu},
@@ -53,48 +52,83 @@ impl Dispatch<OrgKdeKwinAppmenuManager, ()> for Unity {
     }
 }
 
+// Qt can advertise the menu before creating an xdg_toplevel. Keep the
+// address on the wl_surface and ignore destruction of a superseded object.
+#[derive(Default)]
+struct Address {
+    owner: Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    service: String,
+    path: String,
+}
+
+fn with_address<T>(surface: &WlSurface, f: impl FnOnce(&mut Address) -> T) -> T {
+    use std::sync::Mutex;
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(Mutex::<Address>::default);
+        let mut current = states.data_map.get::<Mutex<Address>>().unwrap().lock().unwrap();
+        f(&mut current)
+    })
+}
+
+pub fn apply_address(surface: &WlSurface, window: &smithay::desktop::Window) {
+    with_address(surface, |address| {
+        window_ext::window_set_appmenu(window, address.service.clone(), address.path.clone());
+    });
+}
+
+fn notify(state: &mut Unity, surface: &WlSurface) {
+    let win = state
+        .all_windows()
+        .find(|w| window_ext::window_matches_surface(w, surface))
+        .cloned();
+    if let Some(win) = win {
+        apply_address(surface, &win);
+        state.emit_ipc_event("window_updated", Some(&win));
+    }
+}
+
 impl Dispatch<OrgKdeKwinAppmenu, WlSurface> for Unity {
     fn request(
         state: &mut Self,
         _client: &Client,
-        _resource: &OrgKdeKwinAppmenu,
+        resource: &OrgKdeKwinAppmenu,
         request: org_kde_kwin_appmenu::Request,
         surface: &WlSurface,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        match request {
-            org_kde_kwin_appmenu::Request::SetAddress {
-                service_name,
-                object_path,
-            } => {
-                let win = state.find_window_by_surface(surface);
-                if let Some(win) = win {
-                    window_ext::window_set_appmenu(&win, service_name, object_path);
-                    state.emit_ipc_event("window_updated", Some(&win));
-                }
-            }
-            org_kde_kwin_appmenu::Request::Release => {
-                let win = state.find_window_by_surface(surface);
-                if let Some(win) = win {
-                    window_ext::window_set_appmenu(&win, String::new(), String::new());
-                    state.emit_ipc_event("window_updated", Some(&win));
-                }
-            }
-            _ => {}
+        if let org_kde_kwin_appmenu::Request::SetAddress {
+            service_name,
+            object_path,
+        } = request
+        {
+            with_address(surface, |address| {
+                address.owner = Some(resource.id());
+                address.service = service_name;
+                address.path = object_path;
+            });
+            notify(state, surface);
         }
     }
 
     fn destroyed(
         state: &mut Self,
         _client: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &OrgKdeKwinAppmenu,
+        resource: &OrgKdeKwinAppmenu,
         surface: &WlSurface,
     ) {
-        let win = state.find_window_by_surface(surface);
-        if let Some(win) = win {
-            window_ext::window_set_appmenu(&win, String::new(), String::new());
-            state.emit_ipc_event("window_updated", Some(&win));
+        if surface.is_alive()
+            && with_address(surface, |address| {
+                if address.owner != Some(resource.id()) {
+                    return false;
+                }
+                *address = Address::default();
+                true
+            })
+        {
+            notify(state, surface);
         }
     }
 }

@@ -3,6 +3,7 @@
 use super::*;
 use std::os::unix::fs::FileTypeExt;
 
+pub const RUNTIME: &str = include_str!("../vendor/wayland-runtime-amd64.lock");
 const EXTRA: &str = include_str!("../vendor/wayland-amd64.lock");
 const IMAGE: &str = ".unity/wayland-root";
 const BIN: &str = ".unity/wayland-target/debug/unity-wayland";
@@ -20,7 +21,7 @@ pub fn verify() -> Result {
     Ok(())
 }
 
-fn compositor() -> Result {
+fn prepare_crates() -> Result {
     verify()?;
     let cache = Path::new(".unity/wayland-vendor");
     let stamp = cache.join(".archive");
@@ -31,6 +32,11 @@ fn compositor() -> Result {
         run(Command::new("tar").args(["-xJf", "vendor/wayland-crates.tar.xz", "-C", ".unity"]))?;
         fs::write(stamp, CRATES)?;
     }
+    Ok(())
+}
+
+fn compositor() -> Result {
+    prepare_crates()?;
     run(Command::new("cargo").args([
         "--config",
         "wayland/vendor.toml",
@@ -44,16 +50,7 @@ fn compositor() -> Result {
 }
 
 pub fn compositor_release() -> Result<PathBuf> {
-    verify()?;
-    let cache = Path::new(".unity/wayland-vendor");
-    let stamp = cache.join(".archive");
-    if fs::read_to_string(&stamp).as_deref().ok() != Some(CRATES) {
-        if cache.exists() {
-            fs::remove_dir_all(cache)?;
-        }
-        run(Command::new("tar").args(["-xJf", "vendor/wayland-crates.tar.xz", "-C", ".unity"]))?;
-        fs::write(stamp, CRATES)?;
-    }
+    prepare_crates()?;
     run(Command::new("cargo").args([
         "--config",
         "wayland/vendor.toml",
@@ -78,8 +75,15 @@ fn image() -> Result {
         .args(["--check", "--quiet", "SHA256SUMS"])
         .current_dir(dist))?;
     fetch(EXTRA)?;
+    // A cached X11-only bundle may predate the separate Wayland runtime.
+    let runtime = if entries(RUNTIME).all(|(_, path)| dist.join("pool").join(leaf(path)).is_file()) {
+        ""
+    } else {
+        fetch(RUNTIME)?;
+        RUNTIME
+    };
     let root = Path::new(IMAGE);
-    let index = fs::read_to_string(dist.join("SHA256SUMS"))? + EXTRA;
+    let index = fs::read_to_string(dist.join("SHA256SUMS"))? + runtime + EXTRA;
     let stamp = root.join(".preview-packages");
     if fs::read_to_string(&stamp).ok().as_ref() == Some(&index) {
         return Ok(());
@@ -261,6 +265,21 @@ pub fn preview(mode: Mode) -> Result {
                     "sh",
                     "-ec",
                     r#"
+                        export XDG_CURRENT_DESKTOP=Unity:UnityWayland GTK_CSD=0
+                        gtk_xdg_dir="/usr/share/unity-wayland/xdg-config"
+                        if [ ! -f "$gtk_xdg_dir/gtk-3.0/settings.ini" ]; then
+                            gtk_xdg_dir="${XDG_RUNTIME_DIR:-/tmp}/unity-wayland-xdg-config"
+                            for gtk_dir in gtk-3.0 gtk-4.0; do
+                                mkdir -p "$gtk_xdg_dir/$gtk_dir"
+                                printf '[Settings]\ngtk-decoration-layout=close,minimize,maximize:\ngtk-shell-shows-menubar=1\ngtk-shell-shows-app-menu=1\n' > "$gtk_xdg_dir/$gtk_dir/settings.ini"
+                            done
+                        fi
+                        export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}:$gtk_xdg_dir"
+                        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+                            dbus-update-activation-environment \
+                                WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_CONFIG_DIRS GTK_CSD \
+                                >/dev/null 2>&1 || true
+                        fi
                         for svc in \
                             /usr/lib/x86_64-linux-gnu/unity/unity-panel-service \
                             /usr/lib/x86_64-linux-gnu/indicator-datetime/indicator-datetime-service \
@@ -295,6 +314,9 @@ pub fn preview(mode: Mode) -> Result {
             "--bind",
             ".unity/captures",
             "/run/captures",
+            "--ro-bind",
+            "wayland/tests/check-ipc.py",
+            "/run/check-ipc.py",
             "timeout",
             "--kill-after=5",
             "60",
@@ -312,19 +334,7 @@ pub fn preview(mode: Mode) -> Result {
                     test -n "$WAYLAND_DISPLAY"
                     test -n "$DISPLAY"
                     test -S "$UNITY_WAYLAND_IPC"
-                    python3 -c "
-import os, socket
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(os.environ[\"UNITY_WAYLAND_IPC\"])
-s.sendall(b\"{\\\"op\\\":\\\"ping\\\"}\\n{\\\"op\\\":\\\"get_workarea\\\"}\\n{\\\"op\\\":\\\"get_workspace\\\"}\\n{\\\"op\\\":\\\"set_workspace\\\",\\\"col\\\":1,\\\"row\\\":0}\\n{\\\"op\\\":\\\"set_workspace\\\",\\\"col\\\":0,\\\"row\\\":0}\\n{\\\"op\\\":\\\"list_windows\\\"}\\n\")
-data = s.recv(4096).decode()
-assert \"\\\"pong\\\":true\" in data, data
-assert \"\\\"workarea\\\"\" in data, data
-assert \"\\\"cols\\\":2\" in data, data
-assert \"\\\"col\\\":1,\\\"row\\\":0\" in data, data
-assert \"\\\"windows\\\"\" in data, data
-s.close()
-"
+                    python3 /run/check-ipc.py
                     GDK_BACKEND=x11 gtk3-demo --autoquit
                 '
                 export TEST_X_DISPLAY="$DISPLAY"

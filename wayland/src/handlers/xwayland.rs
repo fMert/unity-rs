@@ -135,40 +135,16 @@ impl XwmHandler for Unity {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        let removed = self
-            .space
-            .elements()
-            .find(|w| w.x11_surface() == Some(&window))
-            .cloned();
+        let removed = self.all_windows().find(|w| w.x11_surface() == Some(&window)).cloned();
         if let Some(win) = removed {
-            self.space.unmap_elem(&win);
-            if !window.is_override_redirect() {
-                let _ = window.set_mapped(false);
-                self.untrack_foreign_toplevel(&win);
-                self.emit_ipc_event("window_unmapped", Some(&win));
-                self.refocus_top_window();
-            }
-            self.dirty = true;
+            if !window.is_override_redirect() { let _ = window.set_mapped(false); }
+            self.forget_window(&win);
         }
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        let removed = self
-            .space
-            .elements()
-            .find(|w| w.x11_surface() == Some(&window))
-            .cloned();
-        if let Some(win) = removed {
-            self.space.unmap_elem(&win);
-            if !window.is_override_redirect() {
-                self.untrack_foreign_toplevel(&win);
-                self.emit_ipc_event("window_unmapped", Some(&win));
-                self.refocus_top_window();
-            }
-            self.dirty = true;
-        }
-        self.minimized_windows
-            .retain(|w| w.x11_surface() != Some(&window));
+        let removed = self.all_windows().find(|w| w.x11_surface() == Some(&window)).cloned();
+        if let Some(win) = removed { self.forget_window(&win); }
     }
 
     fn configure_request(
@@ -194,10 +170,15 @@ impl XwmHandler for Unity {
         if let Some(h) = h {
             geo.size.h = (h as i32).max(1);
         }
+        if window.is_fullscreen() {
+            geo = self.output_geometry();
+        } else if window.is_maximized() {
+            geo = self.work_area();
+        }
         let _ = window.configure(geo);
         let win = self.find_window_by_x11(&window);
         if let Some(win) = win {
-            self.space.map_element(win.clone(), geo.loc, false);
+            self.reposition(&win, geo.loc);
             self.emit_ipc_event("geometry_changed", Some(&win));
         }
         self.dirty = true;
@@ -212,7 +193,7 @@ impl XwmHandler for Unity {
     ) {
         let win = self.find_window_by_x11(&window);
         if let Some(win) = win {
-            self.space.map_element(win.clone(), geometry.loc, false);
+            self.reposition(&win, geometry.loc);
             if !window.is_override_redirect() {
                 self.emit_ipc_event("geometry_changed", Some(&win));
             }
@@ -265,10 +246,10 @@ impl XwmHandler for Unity {
     }
 
     fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(win) = self
+        if let Some((win, _)) = self
             .minimized_windows
             .iter()
-            .find(|e| e.x11_surface() == Some(&window))
+            .find(|(e, _)| e.x11_surface() == Some(&window))
             .cloned()
         {
             let id = window_ext::window_id(&win);
@@ -283,6 +264,7 @@ impl XwmHandler for Unity {
         _button: u32,
         resize_edge: X11ResizeEdge,
     ) {
+        if self.session_locked { return; }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -310,6 +292,7 @@ impl XwmHandler for Unity {
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        if self.session_locked { return; }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };

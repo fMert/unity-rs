@@ -564,7 +564,8 @@ void PanelMenuView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
   nux::ColorLayer layer(nux::color::Transparent, true, rop);
   nux::GetPainter().PushDrawLayer(GfxContext, geo, &layer);
 
-  if (title_texture_)
+  bool const menu_replaces_title = always_show_menus_ && g_getenv("UNITY_WAYLAND_IPC") && ShouldDrawMenus();
+  if (title_texture_ && !menu_replaces_title)
   {
     guint blend_alpha = 0, blend_src = 0, blend_dest = 0;
 

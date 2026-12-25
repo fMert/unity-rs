@@ -1,12 +1,47 @@
 #!/bin/sh
 set -eu
 
-export XDG_CURRENT_DESKTOP=Unity
+export XDG_CURRENT_DESKTOP=Unity:UnityWayland
 export XDG_SESSION_TYPE=wayland
 export MOZ_ENABLE_WAYLAND=1
 export QT_QPA_PLATFORM="wayland;xcb"
 export GDK_BACKEND="wayland,x11"
+export GTK_CSD=0
 export ELECTRON_OZONE_PLATFORM_HINT=auto
+
+setup_gtk_config_dir() {
+    gtk_xdg_dir="/usr/share/unity-wayland/xdg-config"
+    if [ ! -f "$gtk_xdg_dir/gtk-3.0/settings.ini" ]; then
+        if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+            gtk_xdg_dir="$XDG_RUNTIME_DIR/unity-wayland-xdg-config"
+        else
+            gtk_xdg_dir="/tmp/unity-wayland-xdg-config-$(id -u)"
+        fi
+        mkdir -p "$gtk_xdg_dir/gtk-3.0" "$gtk_xdg_dir/gtk-4.0"
+        for gtk_sub in gtk-3.0 gtk-4.0; do
+            cat > "$gtk_xdg_dir/$gtk_sub/settings.ini" <<'EOF'
+[Settings]
+gtk-decoration-layout=close,minimize,maximize:
+gtk-shell-shows-menubar=1
+gtk-shell-shows-app-menu=1
+EOF
+        done
+    fi
+
+    # GTK 3/4 loads system config dirs forward so the last entry wins over /etc/xdg,
+    # while user ~/.config/gtk-{3,4}.0/settings.ini remains untouched and takes precedence.
+    case ":${XDG_CONFIG_DIRS:-/etc/xdg}:" in
+        *":$gtk_xdg_dir:"*)
+            XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}"
+            ;;
+        *)
+            XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}:$gtk_xdg_dir"
+            ;;
+    esac
+    export XDG_CONFIG_DIRS
+}
+
+setup_gtk_config_dir
 
 find_service() {
     name="$1"
@@ -84,9 +119,14 @@ run_inner_session() {
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         dbus-update-activation-environment --systemd \
             WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
-            MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM GDK_BACKEND \
-            ELECTRON_OZONE_PLATFORM_HINT UNITY_WAYLAND_IPC \
+            XDG_CONFIG_DIRS MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM GDK_BACKEND \
+            GTK_CSD ELECTRON_OZONE_PLATFORM_HINT UNITY_WAYLAND_IPC \
             >/dev/null 2>&1 || true
+    fi
+
+    if portal_bin=$(find_service xdg-desktop-portal); then
+        "$portal_bin" >/dev/null 2>&1 &
+        CHILD_PIDS="${CHILD_PIDS:+$CHILD_PIDS }$!"
     fi
 
     start_service unity-settings-daemon unity-settings-daemon

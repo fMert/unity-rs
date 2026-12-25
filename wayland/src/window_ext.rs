@@ -19,7 +19,9 @@ use std::sync::{
     Mutex,
 };
 
-static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+// Keep X11 XIDs intact for indicator-appmenu and use a separate positive
+// 32-bit range for native surfaces (X11 resource IDs have only 29 bits).
+static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1 << 30);
 
 /// Per-window compositor metadata stored inside `Window::user_data()`.
 #[derive(Debug)]
@@ -53,7 +55,8 @@ impl std::fmt::Debug for WindowMetaInner {
 impl WindowMeta {
     pub fn get_or_init(window: &Window) -> &Self {
         window.user_data().insert_if_missing_threadsafe(|| WindowMeta {
-            id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
+            id: window.x11_surface().map(|x| u64::from(x.window_id()))
+                .unwrap_or_else(|| NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed)),
             inner: Mutex::new(WindowMetaInner::default()),
         });
         window.user_data().get::<WindowMeta>().unwrap()

@@ -25,6 +25,7 @@ endif (_schemas_invalid)
 # Actually install and recomple schemas
 message (STATUS "GSettings schemas will be installed into ${GSETTINGS_DIR}")
 install (FILES ${UNITY_SCHEMAS} DESTINATION ${GSETTINGS_DIR} OPTIONAL)
+install (FILES 22_unity-wayland.gschema.override DESTINATION ${GSETTINGS_DIR})
 install (CODE "message (STATUS \"Compiling GSettings schemas\")")
 install (CODE "execute_process (COMMAND ${_glib_comple_schemas} ${GSETTINGS_DIR})")
 
@@ -43,3 +44,9 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/unity7.service DESTINATION ${SYSTEMD_U
 
 # Wayland session
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/unity-wayland.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/wayland-sessions)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/unity-wayland-gtk-settings.ini
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/unity-wayland/xdg-config/gtk-3.0
+        RENAME settings.ini)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/unity-wayland-gtk-settings.ini
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/unity-wayland/xdg-config/gtk-4.0
+        RENAME settings.ini)

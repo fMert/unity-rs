@@ -7,6 +7,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod overview;
 mod preview;
 mod state;
 mod window_ext;
@@ -34,6 +35,30 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+enum OutputBackend {
+    Winit(Box<winit::OutputWindow>),
+    #[cfg(feature = "drm")]
+    Drm(drm::DrmBackend),
+}
+
+impl OutputBackend {
+    fn draw(&mut self, state: &mut Unity) -> Result<bool> {
+        match self {
+            Self::Winit(w) => w.draw(state),
+            #[cfg(feature = "drm")]
+            Self::Drm(d) => d.draw(state),
+        }
+    }
+
+    fn size(&self) -> smithay::utils::Size<i32, smithay::utils::Physical> {
+        match self {
+            Self::Winit(w) => w.size(),
+            #[cfg(feature = "drm")]
+            Self::Drm(_) => (1280, 800).into(),
+        }
     }
 }
 
@@ -87,7 +112,18 @@ fn main() -> Result {
     let mut event_loop: EventLoop<'static, Unity> = EventLoop::try_new()?;
     let display = Display::new()?;
     let mut state = Unity::new(&mut event_loop, display, is_test, is_session)?;
-    let mut output = winit::OutputWindow::new(&mut event_loop, &mut state, is_session)?;
+    let mut output = if use_drm {
+        #[cfg(feature = "drm")]
+        {
+            OutputBackend::Drm(drm::DrmBackend::new(&mut event_loop, &mut state)?)
+        }
+        #[cfg(not(feature = "drm"))]
+        {
+            unreachable!()
+        }
+    } else {
+        OutputBackend::Winit(Box::new(winit::OutputWindow::new(&mut event_loop, &mut state, is_session)?))
+    };
     let socket = state.socket_name.clone();
     let ipc_path = state.ipc.as_ref().map(|s| s.socket_path().to_path_buf());
     let backdrop_path = is_session.then(|| state.backdrop_path.clone());
@@ -220,6 +256,11 @@ fn main() -> Result {
 
         state.space.refresh();
         state.popups.cleanup();
+        if state.backdrop_dirty && !state.session_locked && state.has_ipc_subscribers()
+            && state.last_backdrop_export.is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            state.dirty = true;
+        }
         if state.dirty && Instant::now() >= next_draw {
             rendered |= output.draw(&mut state)?;
             state.dirty = false;

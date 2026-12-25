@@ -17,6 +17,8 @@
  *
  */
 
+#include <cstdlib>
+
 #include "OverlayWindowButtons.h"
 #include "PanelStyle.h"
 #include "UScreen.h"
@@ -25,6 +27,15 @@ namespace
 {
   const int MAIN_LEFT_PADDING = 6;
   const int MENUBAR_PADDING = 4;
+
+  bool CanUseOverlayWindowButtons()
+  {
+    auto* wt = nux::GetWindowThread();
+    if (!wt)
+      return false;
+
+    return wt->IsEmbeddedWindow() || (std::getenv("UNITY_WAYLAND_IPC") != nullptr);
+  }
 }
 
 namespace unity
@@ -72,7 +83,7 @@ void OverlayWindowButtons::UpdateGeometry()
 
 void OverlayWindowButtons::Show()
 {
-  if (!nux::GetWindowThread()->IsEmbeddedWindow())
+  if (!CanUseOverlayWindowButtons())
     return;
 
   UpdateGeometry();
@@ -83,7 +94,7 @@ void OverlayWindowButtons::Show()
 
 void OverlayWindowButtons::Hide()
 {
-  if (!nux::GetWindowThread()->IsEmbeddedWindow())
+  if (!CanUseOverlayWindowButtons())
     return;
 
   ShowWindow(false);

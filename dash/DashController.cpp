@@ -149,6 +149,15 @@ void Controller::SetupDashView()
   view_ = new DashView(std::make_shared<GSettingsScopes>(), std::make_shared<ApplicationStarterImp>());
   AddChild(view_.GetPointer());
 
+  if (g_getenv("UNITY_WAYLAND_IPC"))
+  {
+    // The standalone shell receives clicks across the whole output.
+    view_->mouse_down.connect([this] (int x, int y, unsigned long, unsigned long) {
+      if (!GetInputWindowGeometry().IsPointInside(x + view_->GetAbsoluteX(), y + view_->GetAbsoluteY()))
+        HideDash();
+    });
+  }
+
   nux::HLayout* layout = new nux::HLayout(NUX_TRACKER_LOCATION);
   layout->AddView(view_.GetPointer(), 1);
   layout->SetContentDistribution(nux::MAJOR_POSITION_START);

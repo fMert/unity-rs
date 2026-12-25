@@ -24,9 +24,13 @@ case "$1" in
         command -v bwrap >/dev/null || set -- "$@" bubblewrap ;;
 esac
 case "$1" in
-    wayland|wayland-session|wayland-test)
+    build|install|bundle|wayland|wayland-session|wayland-test)
         command -v cargo >/dev/null || set -- "$@" cargo
         pkg-config --exists xkbcommon 2>/dev/null || set -- "$@" pkg-config libxkbcommon-dev
+        pkg-config --exists gbm 2>/dev/null || set -- "$@" libgbm-dev
+        pkg-config --exists libudev 2>/dev/null || set -- "$@" libudev-dev
+        pkg-config --exists libinput 2>/dev/null || set -- "$@" libinput-dev
+        pkg-config --exists libseat 2>/dev/null || set -- "$@" libseat-dev
         if [ "$1" = wayland-test ]; then
             (command -v compare && command -v convert) > /dev/null || set -- "$@" imagemagick
         fi ;;

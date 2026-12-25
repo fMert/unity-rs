@@ -106,6 +106,8 @@ void Controller::Show(View::Mode mode, bool inhibitors)
   view_->live_background = true;
 
   view_window_->ShowWindow(true);
+  if (!nux::GetWindowThread()->IsEmbeddedWindow() && g_getenv("UNITY_WAYLAND_IPC"))
+    view_window_->GrabPointer();
   view_window_->SetInputFocus();
   nux::GetWindowCompositor().SetAlwaysOnFrontWindow(view_window_.GetPointer());
   nux::GetWindowCompositor().SetKeyFocusArea(view_->key_focus_area());
@@ -152,7 +154,7 @@ void Controller::ConstructView()
   view_->request_hide.connect(sigc::mem_fun(this, &Controller::Hide));
   view_->request_close.connect(sigc::mem_fun(this, &Controller::CancelAndHide));
 
-  if (nux::GetWindowThread()->IsEmbeddedWindow())
+  if (nux::GetWindowThread()->IsEmbeddedWindow() || g_getenv("UNITY_WAYLAND_IPC"))
   {
     view_->size_changed.connect([this] (nux::Area*, int, int) {
       int monitor = UScreen::GetDefault()->GetMonitorWithMouse();

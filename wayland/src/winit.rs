@@ -11,7 +11,9 @@ use smithay::{
             element::{
                 memory::MemoryRenderBufferRenderElement,
                 render_elements,
+                solid::SolidColorRenderElement,
                 surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+                utils::{CropRenderElement, RelocateRenderElement, RescaleRenderElement},
                 AsRenderElements, Kind,
             },
             gles::GlesRenderer,
@@ -36,12 +38,15 @@ render_elements! {
     pub UnityRenderElement<=GlesRenderer>;
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
+    RescaledSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
+    Solid=SolidColorRenderElement,
 }
 
 pub struct OutputWindow {
     backend: WinitGraphicsBackend<GlesRenderer>,
     output: Output,
     tracker: OutputDamageTracker,
+    backdrop_tracker: OutputDamageTracker,
 }
 
 impl OutputWindow {
@@ -80,12 +85,13 @@ impl OutputWindow {
         output.change_current_state(
             Some(mode),
             Some(Transform::Flipped180),
-            None,
+            Some(smithay::output::Scale::Fractional(backend.window().scale_factor())),
             Some((0, 0).into()),
         );
         output.set_preferred(mode);
         state.space.map_output(&output, (0, 0));
         let tracker = OutputDamageTracker::from_output(&output);
+        let backdrop_tracker = OutputDamageTracker::from_output(&output);
         let target = output.clone();
         events
             .handle()
@@ -94,6 +100,8 @@ impl OutputWindow {
                 WinitEvent::Redraw => state.dirty = true,
                 WinitEvent::CloseRequested => state.quit = true,
                 WinitEvent::Resized { size, scale_factor } if size.w > 0 && size.h > 0 => {
+                    let previous = state.output_geometry();
+                    let old_mode = target.current_mode();
                     target.change_current_state(
                         Some(Mode {
                             size,
@@ -103,8 +111,33 @@ impl OutputWindow {
                         Some(smithay::output::Scale::Fractional(scale_factor)),
                         None,
                     );
+                    if let Some(mode) = target.current_mode() {
+                        target.set_preferred(mode);
+                        if let Some(old) = old_mode.filter(|old| *old != mode) {
+                            target.delete_mode(old);
+                        }
+                    }
+                    let screen = state.output_geometry();
+                    if let Some(work) = &mut state.work_area_override {
+                        work.size.w = (work.size.w + screen.size.w - previous.size.w).max(1);
+                        work.size.h = (work.size.h + screen.size.h - previous.size.h).max(1);
+                    }
+                    for lock in &state.lock_surfaces {
+                        lock.with_pending_state(|s| {
+                            s.size = Some((screen.size.w as u32, screen.size.h as u32).into());
+                        });
+                        lock.send_configure();
+                    }
+                    for window in state.all_windows() {
+                        window.with_surfaces(|_, states| {
+                            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                                fs.set_preferred_scale(scale_factor);
+                            });
+                        });
+                    }
                     layer_map_for_output(&target).arrange();
-                    state.dirty = true;
+                    state.last_backdrop_export = None;
+                    state.reflow_windows();
                     state.emit_ipc_event("workarea_changed", None);
                 }
                 _ => {}
@@ -113,6 +146,7 @@ impl OutputWindow {
             backend,
             output,
             tracker,
+            backdrop_tracker,
         })
     }
 
@@ -181,7 +215,11 @@ impl OutputWindow {
             );
         }
 
+        let mut backdrop_mapping = None;
         if state.session_locked {
+            if state.overview.is_some() {
+                state.exit_overview(false);
+            }
             // ext-session-lock-v1 security guarantee: never expose desktop windows while locked.
             let mut elements: Vec<UnityRenderElement> =
                 cursor_elements.into_iter().map(UnityRenderElement::from).collect();
@@ -219,7 +257,8 @@ impl OutputWindow {
             )?;
         } else {
             // Full z-ordered scene with Unity 7 SSD window decorations (--session mode):
-            // Cursor -> Overlay/Top layers -> Windows + Unity 7 SSD -> Bottom/Background layers.
+            // Cursor -> Overlay/Top layers -> Overview or (Windows + Unity 7 SSD) -> Bottom/Background layers.
+            let has_cursor_elements = !cursor_elements.is_empty();
             let mut elements: Vec<UnityRenderElement> =
                 cursor_elements.into_iter().map(UnityRenderElement::from).collect();
 
@@ -235,65 +274,174 @@ impl OutputWindow {
                 }
             }
 
-            for window in state.space.elements().rev() {
-                let win_loc = state.space.element_location(window).unwrap_or_default();
-                let render_loc =
-                    (win_loc - window.geometry().loc).to_physical_precise_round(scale);
-                elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
-                for deco in decorations::render_window_decorations(
-                    renderer,
-                    window,
-                    win_loc,
-                    scale,
-                    state.ssd_enabled,
-                ) {
-                    elements.push(UnityRenderElement::from(deco));
+            if state.overview.is_some() {
+                // Overview (Spread / Expo) occupies the work area; keep Unity Panel & Launcher
+                // visible around it via the shell window beneath, and skip backdrop export.
+                elements.extend(crate::overview::render_overview(renderer, state, scale));
+                for window in state.space.elements().rev() {
+                    if Unity::is_shell_window(window) {
+                        let win_loc = state.space.element_location(window).unwrap_or_default();
+                        let render_loc =
+                            (win_loc - window.geometry().loc).to_physical_precise_round(scale);
+                        elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
+                    }
                 }
-            }
-
-            {
-                let layer_map = layer_map_for_output(&self.output);
-                for layer_kind in [Layer::Bottom, Layer::Background] {
-                    for layer in layer_map.layers_on(layer_kind).rev() {
-                        if let Some(geo) = layer_map.layer_geometry(layer) {
-                            let loc = geo.loc.to_physical_precise_round(scale);
-                            elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
+                {
+                    let layer_map = layer_map_for_output(&self.output);
+                    for layer_kind in [Layer::Bottom, Layer::Background] {
+                        for layer in layer_map.layers_on(layer_kind).rev() {
+                            if let Some(geo) = layer_map.layer_geometry(layer) {
+                                let loc = geo.loc.to_physical_precise_round(scale);
+                                elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
+                            }
                         }
                     }
                 }
-            }
+                if let Some(background) = state.wallpaper.as_ref().and_then(|buffer| {
+                    MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        (0.0, 0.0),
+                        buffer,
+                        None,
+                        None,
+                        Some(state.output_geometry().size),
+                        Kind::Unspecified,
+                    )
+                    .ok()
+                }) {
+                    elements.push(UnityRenderElement::from(background));
+                }
+                self.tracker.render_output(
+                    renderer,
+                    &mut fb,
+                    0,
+                    &elements,
+                    [0.18, 0.04, 0.14, 1.0],
+                )?;
+            } else {
+                let mut desktop_start = elements.len();
+                let hovered = state
+                    .decoration_under(state.pointer_location)
+                    .map(|(w, hit)| (crate::window_ext::window_id(&w), hit));
+                for window in state.space.elements().rev() {
+                    let win_loc = state.space.element_location(window).unwrap_or_default();
+                    let render_loc =
+                        (win_loc - window.geometry().loc).to_physical_precise_round(scale);
+                    elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
+                    if state.shell_raised && Unity::is_shell_window(window) {
+                        desktop_start = elements.len();
+                    }
+                    for deco in decorations::render_window_decorations(
+                        renderer,
+                        window,
+                        win_loc,
+                        scale,
+                        state,
+                        hovered,
+                    ) {
+                        elements.push(UnityRenderElement::from(deco));
+                    }
+                }
 
-            self.tracker.render_output(
-                renderer,
-                &mut fb,
-                0,
-                &elements,
-                [0.18, 0.04, 0.14, 1.0], // Unity Aubergine desktop backdrop
-            )?;
+                {
+                    let layer_map = layer_map_for_output(&self.output);
+                    for layer_kind in [Layer::Bottom, Layer::Background] {
+                        for layer in layer_map.layers_on(layer_kind).rev() {
+                            if let Some(geo) = layer_map.layer_geometry(layer) {
+                                let loc = geo.loc.to_physical_precise_round(scale);
+                                elements.extend(layer.render_elements(renderer, loc, scale, 1.0));
+                            }
+                        }
+                    }
+                }
+
+                let should_export_backdrop = state.backdrop_dirty
+                    && state.has_ipc_subscribers()
+                    && state
+                        .last_backdrop_export
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
+
+                if should_export_backdrop {
+                    state.backdrop_dirty = false;
+                    state.last_backdrop_export = Some(Instant::now());
+                    let region: Rectangle<i32, BufferCoord> =
+                        Rectangle::from_size((size.w, size.h).into());
+                    let wallpaper = state.wallpaper.as_ref().and_then(|buffer| {
+                        MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            (0.0, 0.0),
+                            buffer,
+                            None,
+                            None,
+                            Some(state.output_geometry().size),
+                            Kind::Unspecified,
+                        )
+                        .ok()
+                    });
+
+                    if !state.shell_raised && !has_cursor_elements {
+                        // Common normal desktop path (hardware/named cursor, no raised overlay):
+                        // single render pass + direct framebuffer copy (zero double render).
+                        if let Some(background) = wallpaper {
+                            elements.push(UnityRenderElement::from(background));
+                        }
+                        self.tracker.render_output(
+                            renderer,
+                            &mut fb,
+                            0,
+                            &elements,
+                            [0.18, 0.04, 0.14, 1.0],
+                        )?;
+                        backdrop_mapping = renderer
+                            .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
+                            .ok();
+                    } else {
+                        // Raised shell overlay or software cursor: render desktop-only slice with
+                        // `backdrop_tracker` so `self.tracker` is never mutated twice in one frame
+                        // and neither the overlay nor software cursor leaks into the blur texture.
+                        if !state.shell_raised || wallpaper.is_some() {
+                            if let Some(background) = wallpaper {
+                                elements.push(UnityRenderElement::from(background));
+                            }
+                            self.backdrop_tracker.render_output(
+                                renderer,
+                                &mut fb,
+                                0,
+                                &elements[desktop_start..],
+                                [0.18, 0.04, 0.14, 1.0],
+                            )?;
+                            backdrop_mapping = renderer
+                                .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
+                                .ok();
+                        }
+                        self.tracker.render_output(
+                            renderer,
+                            &mut fb,
+                            0,
+                            &elements,
+                            [0.18, 0.04, 0.14, 1.0],
+                        )?;
+                    }
+                } else {
+                    self.tracker.render_output(
+                        renderer,
+                        &mut fb,
+                        0,
+                        &elements,
+                        [0.18, 0.04, 0.14, 1.0],
+                    )?;
+                }
+            }
         }
 
-        // Queue async PBO readback of the live desktop framebuffer BEFORE swap,
-        // then map it AFTER submit() so map_texture()'s surfaceless make_current()
-        // never detaches the window EGLSurface prior to eglSwapBuffers().
-        let backdrop_mapping = if state.ssd_enabled
-            && !state.session_locked
-            && !state.shell_raised
-            && state.has_ipc_subscribers()
-            && state
-                .last_backdrop_export
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
-        {
-            let region: Rectangle<i32, BufferCoord> =
-                Rectangle::from_size((size.w, size.h).into());
-            renderer
-                .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
-                .ok()
-        } else {
-            None
-        };
-
+        // Map only after swap: map_texture makes the context surfaceless.
         drop(fb);
         self.backend.submit(None)?;
+        // ext-session-lock requires a cleared output before confirming the lock.
+        if let Some(lock) = state.pending_lock.take() {
+            lock.lock();
+            state.emit_ipc_event("session_locked", None);
+        }
 
         if let Some(mapping) = backdrop_mapping {
             if let Ok(pixels) = self.backend.renderer().map_texture(&mapping) {
@@ -314,7 +462,6 @@ impl OutputWindow {
                             && std::fs::rename(&tmp_path, &state.backdrop_path).is_ok()
                         {
                             state.backdrop_gen = next_gen;
-                            state.last_backdrop_export = Some(Instant::now());
                             state.emit_backdrop_updated(size.w, size.h, next_gen);
                         } else {
                             let _ = std::fs::remove_file(&tmp_path);

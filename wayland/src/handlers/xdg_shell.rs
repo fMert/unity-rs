@@ -38,7 +38,9 @@ impl XdgShellHandler for Unity {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let wl = surface.wl_surface().clone();
         let window = Window::new_wayland_window(surface);
+        super::appmenu::apply_address(&wl, &window);
         let _ = window_ext::window_id(&window);
         window_ext::window_set_workspace(&window, self.workspace);
         // Place at work area origin (right beside Unity Launcher and below Unity Panel
@@ -53,16 +55,10 @@ impl XdgShellHandler for Unity {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl = surface.wl_surface();
-        let win = self.find_window_by_surface(wl);
+        let win = self.all_windows().find(|w| window_ext::window_matches_surface(w, wl)).cloned();
         if let Some(win) = win {
-            self.space.unmap_elem(&win);
-            self.untrack_foreign_toplevel(&win);
-            self.emit_ipc_event("window_unmapped", Some(&win));
-            self.refocus_top_window();
-            self.dirty = true;
+            self.forget_window(&win);
         }
-        self.minimized_windows
-            .retain(|w| !window_ext::window_matches_surface(w, wl));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -121,6 +117,7 @@ impl XdgShellHandler for Unity {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.session_locked { return; }
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
@@ -159,6 +156,7 @@ impl XdgShellHandler for Unity {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
+        if self.session_locked { return; }
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
@@ -199,6 +197,7 @@ impl XdgShellHandler for Unity {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.session_locked { return; }
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
@@ -296,11 +295,9 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
     }
 
     popups.commit(surface);
-    if let Some(popup) = popups.find_popup(surface) {
-        if let PopupKind::Xdg(ref xdg) = popup {
-            if !xdg.is_initial_configure_sent() {
-                let _ = xdg.send_configure();
-            }
+    if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface) {
+        if !xdg.is_initial_configure_sent() {
+            let _ = xdg.send_configure();
         }
     }
 }

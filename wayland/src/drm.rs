@@ -7,7 +7,7 @@
 
 #![cfg(feature = "drm")]
 
-use crate::{decorations, winit::UnityRenderElement, Result as AppResult, Unity};
+use crate::{decorations, overview, winit::UnityRenderElement, Result as AppResult, Unity};
 use smithay::{
     backend::{
         allocator::{
@@ -280,6 +280,12 @@ impl DrmBackend {
                                 Ok(()) => {
                                     surface.waiting_for_vblank = true;
                                     any_visible = true;
+                                    if state.session_locked {
+                                        if let Some(lock) = state.pending_lock.take() {
+                                            lock.lock();
+                                            state.emit_ipc_event("session_locked", None);
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -290,6 +296,12 @@ impl DrmBackend {
                             }
                         } else {
                             send_output_frames(state, output);
+                            if state.session_locked {
+                                if let Some(lock) = state.pending_lock.take() {
+                                    lock.lock();
+                                    state.emit_ipc_event("session_locked", None);
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -775,6 +787,23 @@ fn build_output_elements(
         return (elements, [0.0, 0.0, 0.0, 1.0], visible);
     }
 
+    if state.ssd_enabled && state.overview.is_some() {
+        let mut elements: Vec<UnityRenderElement> = cursor_elements
+            .into_iter()
+            .map(UnityRenderElement::from)
+            .collect();
+        elements.extend(overview::render_overview(renderer, state, scale));
+        for window in state.space.elements().rev() {
+            if Unity::is_shell_window(window) {
+                let win_loc = state.space.element_location(window).unwrap_or_default();
+                let rel_loc = win_loc - output_loc;
+                let render_loc = (rel_loc - window.geometry().loc).to_physical_precise_round(scale);
+                elements.extend(window.render_elements(renderer, render_loc, scale, 1.0));
+            }
+        }
+        return (elements, [0.18, 0.04, 0.14, 1.0], true);
+    }
+
     // Full z-ordered scene in front-to-back order:
     // Cursor -> Overlay/Top layers -> Windows + Unity 7 SSD -> Bottom/Background layers.
     let mut elements: Vec<UnityRenderElement> = cursor_elements
@@ -796,6 +825,8 @@ fn build_output_elements(
         }
     }
 
+    let hovered = state.decoration_under(state.pointer_location)
+        .map(|(w, hit)| (crate::window_ext::window_id(&w), hit));
     for window in state.space.elements().rev() {
         let win_loc = state.space.element_location(window).unwrap_or_default();
         let rel_loc = win_loc - output_loc;
@@ -808,7 +839,8 @@ fn build_output_elements(
                 window,
                 rel_loc,
                 scale,
-                state.ssd_enabled,
+                state,
+                hovered,
             ) {
                 elements.push(UnityRenderElement::from(deco));
             }

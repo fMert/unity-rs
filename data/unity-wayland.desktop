@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=Unity (Wayland)
 Comment=This session logs you into Unity on Wayland
+TryExec=unity-wayland
 Exec=unity-wayland-session
 Type=Application
-DesktopNames=Unity:Unity7:ubuntu
+DesktopNames=Unity;Unity7;ubuntu;UnityWayland;

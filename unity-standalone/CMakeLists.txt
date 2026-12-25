@@ -35,6 +35,7 @@ target_link_libraries (unity-standalone
 add_executable (unity-wayland-shell WaylandShell.cpp)
 target_link_libraries (unity-wayland-shell
                        dash-lib
+                       shortcuts-lib
                        hud-lib
                        switcher-lib
                        launcher-lib

@@ -7,25 +7,21 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
-default = []
-# Bare-metal DRM/KMS + GBM + libinput + udev + libseat backend (`src/drm.rs`).
-# Cargo's `--frozen` resolver validates crates referenced by optional features against
-# `Cargo.lock` and `.unity/wayland-vendor` even when disabled by default, so uncomment
-# the Smithay backend features below once `Cargo.lock` and `vendor/wayland-crates.tar.xz`
-# include `drm`, `gbm`, `input`, `libseat`, `udev`, and `aliasable`:
-# drm = [
-#     "smithay/backend_drm",
-#     "smithay/backend_gbm",
-#     "smithay/backend_libinput",
-#     "smithay/backend_udev",
-#     "smithay/backend_session_libseat",
-#     "smithay/renderer_multi",
-# ]
-drm = []
+default = ["drm"]
+drm = [
+    "smithay/backend_drm",
+    "smithay/backend_gbm",
+    "smithay/backend_libinput",
+    "smithay/backend_udev",
+    "smithay/backend_session_libseat",
+    "smithay/renderer_multi",
+]
 
 [dependencies]
 ab_glyph = "0.2"
 bitflags = "2"
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend", "xwayland"] }
 wayland-protocols-plasma = { version = "0.3", features = ["server"] }
+wayland-scanner = "0.31"
+wayland-server = "0.31"
 

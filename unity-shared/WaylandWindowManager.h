@@ -41,6 +41,8 @@ public:
   bool Refresh();
   void SetWorkArea(nux::Geometry const& rect);
   void SetShellRaised(bool raised);
+  void ReloadWallpaper() { SendRequest("{\"op\":\"reload_wallpaper\"}"); }
+  void ReloadButtons() { SendRequest("{\"op\":\"reload_buttons\"}"); }
 
   Window GetActiveWindow() const override;
   std::vector<Window> GetWindowsInStackingOrder() const override;
@@ -85,13 +87,13 @@ public:
   void Lower(Window window_id) override;
   void RestackBelow(Window window_id, Window sibling_id) override;
 
-  void TerminateScale() override {}
-  bool IsScaleActive() const override { return false; }
-  bool IsScaleActiveForGroup() const override { return false; }
+  void TerminateScale() override;
+  bool IsScaleActive() const override;
+  bool IsScaleActiveForGroup() const override;
 
-  void InitiateExpo() override {}
-  void TerminateExpo() override {}
-  bool IsExpoActive() const override { return false; }
+  void InitiateExpo() override;
+  void TerminateExpo() override;
+  bool IsExpoActive() const override;
 
   bool IsWallActive() const override { return false; }
   bool IsAnyWindowMoving() const override { return false; }
@@ -146,6 +148,7 @@ public:
   sigc::signal<void, Window, std::string const&> window_app_id_changed;
   sigc::signal<void, Window, std::string const&, std::string const&> window_appmenu_changed;
   sigc::signal<void, int, int, uint32_t> backdrop_updated;
+  sigc::signal<void, int, int> output_resized;
   sigc::signal<void, std::string const&> shell_action_requested;
 
 protected:
@@ -192,6 +195,9 @@ private:
   Window saved_focus_window_ = 0;
   uint64_t active_counter_ = 0;
   bool in_show_desktop_ = false;
+  bool scale_active_ = false;
+  bool scale_for_group_ = false;
+  bool expo_active_ = false;
   nux::Geometry screen_geo_{0, 0, 1280, 800};
   nux::Geometry workarea_geo_{0, 0, 1280, 800};
   nux::Point current_viewport_{0, 0};

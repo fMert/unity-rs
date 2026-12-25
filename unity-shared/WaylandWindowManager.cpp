@@ -60,6 +60,19 @@ bool ExtractJsonString(std::string const& json, std::string const& key, std::str
         case 'n': out.push_back('\n'); break;
         case 'r': out.push_back('\r'); break;
         case 't': out.push_back('\t'); break;
+        case 'u':
+        {
+          // The compositor sends UTF-8 directly and escapes C0 controls.
+          if (pos + 4 > json.size() || json.compare(pos, 2, "00") != 0)
+            return false;
+          int hi = g_ascii_xdigit_value(json[pos + 2]);
+          int lo = g_ascii_xdigit_value(json[pos + 3]);
+          if (hi < 0 || lo < 0)
+            return false;
+          out.push_back(static_cast<char>((hi << 4) | lo));
+          pos += 4;
+          break;
+        }
         default: out.push_back(esc); break;
       }
     }
@@ -147,7 +160,12 @@ bool ExtractJsonObject(std::string const& json, std::string const& key, std::str
   for (size_t i = pos; i < json.size(); ++i)
   {
     char c = json[i];
-    if (c == '"' && (i == 0 || json[i - 1] != '\\'))
+    if (in_str && c == '\\')
+    {
+      ++i;
+      continue;
+    }
+    if (c == '"')
       in_str = !in_str;
     if (in_str)
       continue;
@@ -179,8 +197,8 @@ WaylandWindowManager::WaylandWindowManager(std::string socket_path)
 
   if (!socket_path_.empty())
   {
-    Refresh();
     StartEventSubscription();
+    Refresh();
   }
 }
 
@@ -234,7 +252,9 @@ std::string WaylandWindowManager::SendRequest(std::string const& json_line) cons
   size_t written = 0;
   while (written < payload.size())
   {
-    ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
+    ssize_t n = ::send(fd, payload.data() + written, payload.size() - written, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
     {
       ::close(fd);
@@ -245,19 +265,21 @@ std::string WaylandWindowManager::SendRequest(std::string const& json_line) cons
 
   std::string response;
   char buf[2048];
-  while (response.find('\n') == std::string::npos)
+  while (response.size() < 4 * 1024 * 1024)
   {
     ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
       break;
     response.append(buf, static_cast<size_t>(n));
+    if (std::memchr(buf, '\n', n))
+      break;
   }
   ::close(fd);
 
   auto nl = response.find('\n');
-  if (nl != std::string::npos)
-    response.resize(nl);
-  return response;
+  return nl == std::string::npos ? std::string() : response.substr(0, nl);
 }
 
 bool WaylandWindowManager::IsConnected() const
@@ -289,7 +311,7 @@ void WaylandWindowManager::StartEventSubscription()
     return;
 
   const char* sub = "{\"op\":\"subscribe\"}\n";
-  if (::write(event_fd_, sub, std::strlen(sub)) <= 0)
+  if (::send(event_fd_, sub, std::strlen(sub), MSG_NOSIGNAL) != static_cast<ssize_t>(std::strlen(sub)))
   {
     ::close(event_fd_);
     event_fd_ = -1;
@@ -297,8 +319,11 @@ void WaylandWindowManager::StartEventSubscription()
   }
 
   int flags = ::fcntl(event_fd_, F_GETFL, 0);
-  if (flags >= 0)
-    ::fcntl(event_fd_, F_SETFL, flags | O_NONBLOCK);
+  if (flags < 0 || ::fcntl(event_fd_, F_SETFL, flags | O_NONBLOCK) < 0)
+  {
+    StopEventSubscription();
+    return;
+  }
 
   event_channel_ = g_io_channel_unix_new(event_fd_);
   g_io_channel_set_encoding(event_channel_, nullptr, nullptr);
@@ -335,6 +360,7 @@ gboolean WaylandWindowManager::OnEventReadable(GIOChannel*, GIOCondition cond, g
   if (cond & (G_IO_HUP | G_IO_ERR))
   {
     self->event_watch_id_ = 0;
+    self->StopEventSubscription();
     return FALSE;
   }
   char buf[4096];
@@ -352,6 +378,7 @@ gboolean WaylandWindowManager::OnEventReadable(GIOChannel*, GIOCondition cond, g
     else
     {
       self->event_watch_id_ = 0;
+      self->StopEventSubscription();
       return FALSE;
     }
   }
@@ -493,6 +520,41 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
     return;
   }
 
+  if (ev == "spread_changed")
+  {
+    bool active = false;
+    bool for_group = false;
+    if (ExtractJsonBool(line, "active", active))
+    {
+      ExtractJsonBool(line, "for_group", for_group);
+      bool const changed = (active != scale_active_) || (active && for_group != scale_for_group_);
+      scale_active_ = active;
+      scale_for_group_ = active ? for_group : false;
+      if (changed)
+      {
+        if (scale_active_)
+          initiate_spread.emit();
+        else
+          terminate_spread.emit();
+      }
+    }
+    return;
+  }
+
+  if (ev == "expo_changed")
+  {
+    bool active = false;
+    if (ExtractJsonBool(line, "active", active) && active != expo_active_)
+    {
+      expo_active_ = active;
+      if (expo_active_)
+        initiate_expo.emit();
+      else
+        terminate_expo.emit();
+    }
+    return;
+  }
+
   if (ev == "workarea_changed" || ev == "show_desktop_changed")
   {
     std::string wa_obj;
@@ -505,6 +567,13 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
         workarea_geo_ = nux::Geometry(static_cast<int>(x), static_cast<int>(y),
                                       static_cast<int>(w), static_cast<int>(h));
       }
+    }
+    int64_t width = 0, height = 0;
+    if (ExtractJsonInt(line, "screen_w", width) && ExtractJsonInt(line, "screen_h", height) &&
+        width > 0 && height > 0 && (width != screen_geo_.width || height != screen_geo_.height))
+    {
+      screen_geo_ = nux::Geometry(0, 0, width, height);
+      output_resized.emit(width, height);
     }
     bool sd = false;
     if (ExtractJsonBool(line, "show_desktop", sd) && sd != in_show_desktop_)
@@ -520,6 +589,8 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
   {
     if (ev == "focus_changed")
     {
+      for (auto& kv : windows_)
+        kv.second.active = false;
       active_window_ = 0;
       window_focus_changed.emit(0);
     }
@@ -570,14 +641,14 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
     stacking_order_.push_back(info.id);
     window_focus_changed.emit(info.id);
   }
-  else if (ev == "geometry_changed")
+  if (ev == "geometry_changed" || ev == "window_updated")
   {
     if (!existed || prev.geo.x != info.geo.x || prev.geo.y != info.geo.y)
       window_moved.emit(info.id);
     if (!existed || prev.geo.width != info.geo.width || prev.geo.height != info.geo.height)
       window_resized.emit(info.id);
   }
-  else if (ev == "window_updated")
+  if (ev == "window_updated" || ev == "geometry_changed")
   {
     if (!existed)
     {
@@ -668,7 +739,12 @@ bool WaylandWindowManager::Refresh()
   for (size_t i = arr_start; i < resp.size(); ++i)
   {
     char c = resp[i];
-    if (c == '"' && (i == 0 || resp[i - 1] != '\\'))
+    if (in_str && c == '\\')
+    {
+      ++i;
+      continue;
+    }
+    if (c == '"')
       in_str = !in_str;
     if (in_str)
       continue;
@@ -776,7 +852,10 @@ bool WaylandWindowManager::IsWindowVisible(Window window_id) const
 
 bool WaylandWindowManager::IsWindowOnTop(Window window_id) const
 {
-  return !stacking_order_.empty() && stacking_order_.back() == window_id;
+  for (auto it = stacking_order_.rbegin(); it != stacking_order_.rend(); ++it)
+    if (IsWindowOnCurrentDesktop(*it) && IsWindowVisible(*it))
+      return *it == window_id;
+  return false;
 }
 
 bool WaylandWindowManager::IsWindowShaded(Window) const
@@ -902,9 +981,54 @@ void WaylandWindowManager::FocusWindowGroup(std::vector<Window> const& windows,
   }
 }
 
-bool WaylandWindowManager::ScaleWindowGroup(std::vector<Window> const&, int, bool)
+void WaylandWindowManager::TerminateScale()
 {
-  return false;
+  SendRequest("{\"op\":\"terminate_spread\"}");
+}
+
+bool WaylandWindowManager::IsScaleActive() const
+{
+  return scale_active_;
+}
+
+bool WaylandWindowManager::IsScaleActiveForGroup() const
+{
+  return scale_active_ && scale_for_group_;
+}
+
+void WaylandWindowManager::InitiateExpo()
+{
+  SendRequest("{\"op\":\"initiate_expo\"}");
+}
+
+void WaylandWindowManager::TerminateExpo()
+{
+  SendRequest("{\"op\":\"terminate_expo\"}");
+}
+
+bool WaylandWindowManager::IsExpoActive() const
+{
+  return expo_active_;
+}
+
+bool WaylandWindowManager::ScaleWindowGroup(std::vector<Window> const& windows, int, bool)
+{
+  if (windows.empty())
+    return false;
+  std::ostringstream os;
+  os << "{\"op\":\"scale_window_group\",\"ids\":[";
+  for (size_t i = 0; i < windows.size(); ++i)
+  {
+    if (i > 0)
+      os << ",";
+    os << windows[i];
+  }
+  os << "]}";
+  std::string const resp = SendRequest(os.str());
+  bool active = false;
+  if (ExtractJsonBool(resp, "active", active))
+    return active;
+  return !resp.empty();
 }
 
 void WaylandWindowManager::MoveResizeWindow(Window window_id, nux::Geometry geo)
@@ -918,7 +1042,7 @@ void WaylandWindowManager::MoveResizeWindow(Window window_id, nux::Geometry geo)
 
 void WaylandWindowManager::StartMove(Window window_id, int, int)
 {
-  Activate(window_id);
+  SendRequest("{\"op\":\"start_move\",\"id\":" + std::to_string(window_id) + "}");
 }
 
 int WaylandWindowManager::GetWindowMonitor(Window) const
@@ -970,7 +1094,7 @@ void WaylandWindowManager::CheckWindowIntersections(nux::Geometry const& region,
   for (auto const& kv : windows_)
   {
     auto const& info = kv.second;
-    if (info.minimized)
+    if (info.minimized || !IsWindowOnCurrentDesktop(info.id))
       continue;
     if (!info.geo.Intersect(region).IsNull())
     {
@@ -1087,6 +1211,8 @@ void WaylandWindowManager::AddProperties(debug::IntrospectionData& introspection
                .add("active_window", static_cast<uint64_t>(active_window_))
                .add("window_count", static_cast<uint64_t>(windows_.size()))
                .add("in_show_desktop", in_show_desktop_)
+               .add("scale_active", scale_active_)
+               .add("expo_active", expo_active_)
                .add("workspace_col", current_viewport_.x)
                .add("workspace_row", current_viewport_.y);
 }

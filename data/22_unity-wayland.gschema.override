@@ -1,0 +1,2 @@
+[org.gnome.desktop.wm.preferences:UnityWayland]
+button-layout = 'close,minimize,maximize:'

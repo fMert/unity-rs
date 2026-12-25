@@ -6,20 +6,21 @@
 use crate::{
     decorations::{self, DecoHit},
     grabs::{MoveSurfaceGrab, ResizeEdge, ResizeSurfaceGrab},
+    overview::NavDir,
     state::{Unity, WORKSPACE_COLS, WORKSPACE_ROWS},
     window_ext::{self, TileZone},
 };
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
+        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     desktop::{layer_map_for_output, Window},
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{
-            AxisFrame, ButtonEvent, CursorImageStatus, Focus,
-            GrabStartData as PointerGrabStartData, MotionEvent, RelativeMotionEvent,
+            AxisFrame, ButtonEvent, CursorImageStatus, Focus, GrabStartData as PointerGrabStartData,
+            MotionEvent, RelativeMotionEvent,
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -28,8 +29,12 @@ use smithay::{
 };
 use std::time::{Duration, Instant};
 
+// UnityScreen::ShowHudTerminate uses the X event timestamps.
+const ALT_TAP_DURATION_MS: u32 = 250;
+
 #[derive(Debug, Clone, Copy)]
 enum CompositorAction {
+    Consumed,
     CloseFocused,
     CycleFocus(bool),
     MaximizeOrRestore,
@@ -38,6 +43,11 @@ enum CompositorAction {
     ToggleShowDesktop,
     SwitchWorkspace(i8, i8),
     MoveWindowWorkspace(i8, i8),
+    ToggleSpread { all_workspaces: bool },
+    ToggleExpo,
+    OverviewEscape,
+    OverviewNav(NavDir),
+    OverviewCommit,
 }
 
 fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAction> {
@@ -45,9 +55,24 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
         return Some(CompositorAction::CloseFocused);
     }
     if mods.alt && !mods.ctrl && !mods.logo && (sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab) {
-        return Some(CompositorAction::CycleFocus(mods.shift || sym == keysyms::KEY_ISO_Left_Tab));
+        return Some(CompositorAction::CycleFocus(
+            mods.shift || sym == keysyms::KEY_ISO_Left_Tab,
+        ));
     }
     if mods.logo && !mods.alt {
+        if !mods.ctrl {
+            match sym {
+                keysyms::KEY_w | keysyms::KEY_W => {
+                    return Some(CompositorAction::ToggleSpread {
+                        all_workspaces: mods.shift,
+                    });
+                }
+                keysyms::KEY_s | keysyms::KEY_S if !mods.shift => {
+                    return Some(CompositorAction::ToggleExpo);
+                }
+                _ => {}
+            }
+        }
         match sym {
             keysyms::KEY_Up => return Some(CompositorAction::MaximizeOrRestore),
             keysyms::KEY_Down => return Some(CompositorAction::RestoreOrMinimize),
@@ -74,13 +99,25 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
         }
         match sym {
             keysyms::KEY_KP_4 | keysyms::KEY_KP_Left => return Some(CompositorAction::Tile(TileZone::Left)),
-            keysyms::KEY_KP_6 | keysyms::KEY_KP_Right => return Some(CompositorAction::Tile(TileZone::Right)),
+            keysyms::KEY_KP_6 | keysyms::KEY_KP_Right => {
+                return Some(CompositorAction::Tile(TileZone::Right))
+            }
             keysyms::KEY_KP_8 | keysyms::KEY_KP_Up => return Some(CompositorAction::Tile(TileZone::Top)),
-            keysyms::KEY_KP_2 | keysyms::KEY_KP_Down => return Some(CompositorAction::Tile(TileZone::Bottom)),
-            keysyms::KEY_KP_7 | keysyms::KEY_KP_Home => return Some(CompositorAction::Tile(TileZone::TopLeft)),
-            keysyms::KEY_KP_9 | keysyms::KEY_KP_Page_Up => return Some(CompositorAction::Tile(TileZone::TopRight)),
-            keysyms::KEY_KP_1 | keysyms::KEY_KP_End => return Some(CompositorAction::Tile(TileZone::BottomLeft)),
-            keysyms::KEY_KP_3 | keysyms::KEY_KP_Page_Down => return Some(CompositorAction::Tile(TileZone::BottomRight)),
+            keysyms::KEY_KP_2 | keysyms::KEY_KP_Down => {
+                return Some(CompositorAction::Tile(TileZone::Bottom))
+            }
+            keysyms::KEY_KP_7 | keysyms::KEY_KP_Home => {
+                return Some(CompositorAction::Tile(TileZone::TopLeft))
+            }
+            keysyms::KEY_KP_9 | keysyms::KEY_KP_Page_Up => {
+                return Some(CompositorAction::Tile(TileZone::TopRight))
+            }
+            keysyms::KEY_KP_1 | keysyms::KEY_KP_End => {
+                return Some(CompositorAction::Tile(TileZone::BottomLeft))
+            }
+            keysyms::KEY_KP_3 | keysyms::KEY_KP_Page_Down => {
+                return Some(CompositorAction::Tile(TileZone::BottomRight))
+            }
             keysyms::KEY_KP_5 | keysyms::KEY_KP_Begin => return Some(CompositorAction::MaximizeOrRestore),
             _ => {}
         }
@@ -91,13 +128,15 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
 impl Unity {
     fn execute_action(&mut self, action: CompositorAction) {
         match action {
+            CompositorAction::Consumed => {}
             CompositorAction::CloseFocused => {
                 if let Some(win) = self.focused_window() {
                     self.close_window(&win);
                 }
             }
             CompositorAction::CycleFocus(reverse) => {
-                if self.has_ipc_subscribers() {
+                if self.has_ipc_subscribers() && self.space.elements().any(Self::is_shell_window) {
+                    self.switcher_pending = true;
                     self.emit_shell_action(if reverse { "switcher_prev" } else { "switcher" });
                 } else {
                     self.cycle_focus(reverse);
@@ -141,23 +180,65 @@ impl Unity {
                     self.move_window_to_workspace(&win, nc, nr, true);
                 }
             }
+            CompositorAction::ToggleSpread { all_workspaces } => {
+                self.toggle_spread(all_workspaces);
+            }
+            CompositorAction::ToggleExpo => {
+                self.toggle_expo();
+            }
+            CompositorAction::OverviewEscape => {
+                self.exit_overview(true);
+            }
+            CompositorAction::OverviewNav(dir) => {
+                self.overview_navigate(dir);
+            }
+            CompositorAction::OverviewCommit => {
+                self.overview_commit();
+            }
         }
     }
 
-    fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecoHit)> {
-        if !self.ssd_enabled {
+    fn point_in_work_area(&self, pos: Point<f64, Logical>) -> bool {
+        let wa = self.work_area();
+        pos.x >= wa.loc.x as f64
+            && pos.x < (wa.loc.x + wa.size.w) as f64
+            && pos.y >= wa.loc.y as f64
+            && pos.y < (wa.loc.y + wa.size.h) as f64
+    }
+
+    /// Surface hit-test restricted to Unity's shell / top layers (used outside `work_area`
+    /// while Spread or Expo is active so Panel & Launcher buttons remain clickable).
+    fn shell_surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let (surface, loc) = self.surface_under(pos)?;
+        let is_shell = self
+            .find_window_by_surface(&surface)
+            .is_none_or(|w| Self::is_shell_window(&w));
+        is_shell.then_some((surface, loc))
+    }
+
+    pub(crate) fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecoHit)> {
+        if !self.ssd_enabled || self.shell_raised || self.session_locked || self.overview.is_some() {
             return None;
         }
-        for win in self.space.elements().rev() {
-            if !decorations::should_decorate(win, self.ssd_enabled) {
-                continue;
+        if let Some(out) = self.space.outputs().next() {
+            let map = layer_map_for_output(out);
+            let rel = pos - self.space.output_geometry(out)?.loc.to_f64();
+            if [Layer::Overlay, Layer::Top]
+                .iter()
+                .any(|&layer| map.layer_under(layer, rel).is_some())
+            {
+                return None;
             }
+        }
+        for win in self.space.elements().rev() {
             let Some(loc) = self.space.element_location(win) else {
                 continue;
             };
             let size = win.geometry().size;
-            if let Some(hit) = decorations::hit_test(loc, size, pos) {
-                return Some((win.clone(), hit));
+            if decorations::should_decorate(win, true) {
+                if let Some(hit) = decorations::hit_test(loc, size, pos) {
+                    return Some((win.clone(), hit));
+                }
             }
             // Stop searching windows behind an opaque client surface that contains `pos`.
             if pos.x >= loc.x as f64
@@ -185,13 +266,15 @@ impl Unity {
         self.dirty = true;
         self.idle_notifier_state.notify_activity(&self.seat);
         let locked = self.session_locked;
+        if locked && self.overview.is_some() {
+            self.exit_overview(false);
+        }
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let state = event.state();
-                let handle_shortcuts =
-                    self.handle_shortcuts && !locked && !self.are_shortcuts_inhibited();
+                let handle_shortcuts = self.handle_shortcuts && !locked && !self.are_shortcuts_inhibited();
                 let mut shell_trigger: Option<&'static str> = None;
 
                 let action = self.seat.get_keyboard().unwrap().input::<CompositorAction, _>(
@@ -204,33 +287,116 @@ impl Unity {
                         let sym = keysym.modified_sym().raw();
                         let is_super = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
                         let is_alt = sym == keysyms::KEY_Alt_L || sym == keysyms::KEY_Alt_R;
+                        let code = event.key_code();
+                        if state == KeyState::Released && unity.intercepted_keys.remove(&code) {
+                            return FilterResult::Intercept(CompositorAction::Consumed);
+                        }
+                        if unity.overview.is_some() && !locked {
+                            unity.super_pressed_alone = false;
+                            unity.alt_tap_start = None;
+                            if state == KeyState::Pressed {
+                                if let Some(act) = match_unity_shortcut(modifiers, sym) {
+                                    if matches!(
+                                        act,
+                                        CompositorAction::ToggleSpread { .. }
+                                            | CompositorAction::ToggleExpo
+                                    ) {
+                                        unity.intercepted_keys.insert(code);
+                                        return FilterResult::Intercept(act);
+                                    }
+                                }
+                                let ov_act = match sym {
+                                    keysyms::KEY_Escape => CompositorAction::OverviewEscape,
+                                    keysyms::KEY_Left => CompositorAction::OverviewNav(NavDir::Left),
+                                    keysyms::KEY_Right => {
+                                        CompositorAction::OverviewNav(NavDir::Right)
+                                    }
+                                    keysyms::KEY_Up => CompositorAction::OverviewNav(NavDir::Up),
+                                    keysyms::KEY_Down => CompositorAction::OverviewNav(NavDir::Down),
+                                    keysyms::KEY_Tab => CompositorAction::OverviewNav(
+                                        if modifiers.shift {
+                                            NavDir::Prev
+                                        } else {
+                                            NavDir::Next
+                                        },
+                                    ),
+                                    keysyms::KEY_ISO_Left_Tab => {
+                                        CompositorAction::OverviewNav(NavDir::Prev)
+                                    }
+                                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                                        CompositorAction::OverviewCommit
+                                    }
+                                    _ => CompositorAction::Consumed,
+                                };
+                                unity.intercepted_keys.insert(code);
+                                return FilterResult::Intercept(ov_act);
+                            }
+                            return FilterResult::Intercept(CompositorAction::Consumed);
+                        }
                         if handle_shortcuts {
                             if state == KeyState::Pressed {
                                 if is_super && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
                                     unity.super_pressed_alone = true;
-                                    unity.super_press_time = Some(Instant::now());
-                                    unity.alt_pressed_alone = false;
+                                    shell_trigger = Some("super_press");
+                                    unity.alt_tap_start = None;
                                 } else if is_alt && !modifiers.ctrl && !modifiers.logo && !modifiers.shift {
-                                    unity.alt_pressed_alone = true;
+                                    unity.alt_tap_start = Some(time);
+                                    shell_trigger = Some("alt_press");
                                     unity.super_pressed_alone = false;
                                 } else {
+                                    if unity.super_pressed_alone {
+                                        shell_trigger = Some("super_cancel");
+                                    }
                                     unity.super_pressed_alone = false;
-                                    unity.alt_pressed_alone = false;
+                                    unity.alt_tap_start = None;
+                                }
+                                if sym == keysyms::KEY_Escape
+                                    && (unity.switcher_pending || unity.shell_raised)
+                                {
+                                    unity.switcher_pending = false;
+                                    shell_trigger = Some("close_overlays");
+                                    unity.intercepted_keys.insert(code);
+                                    return FilterResult::Intercept(CompositorAction::Consumed);
                                 }
                                 if let Some(act) = match_unity_shortcut(modifiers, sym) {
+                                    if unity.shell_raised
+                                        && !matches!(
+                                            act,
+                                            CompositorAction::CycleFocus(_)
+                                                | CompositorAction::ToggleSpread { .. }
+                                                | CompositorAction::ToggleExpo
+                                        )
+                                    {
+                                        return FilterResult::Forward;
+                                    }
+                                    if matches!(
+                                        act,
+                                        CompositorAction::ToggleSpread { .. }
+                                            | CompositorAction::ToggleExpo
+                                    ) {
+                                        unity.super_pressed_alone = false;
+                                        shell_trigger = Some("super_cancel");
+                                    }
+                                    unity.intercepted_keys.insert(code);
                                     return FilterResult::Intercept(act);
                                 }
                             } else if state == KeyState::Released {
                                 if is_super && unity.super_pressed_alone {
+                                    shell_trigger = Some("super_release");
                                     unity.super_pressed_alone = false;
-                                    let held_long = unity
-                                        .super_press_time
-                                        .take()
-                                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(650));
-                                    shell_trigger = Some(if held_long { "shortcuts" } else { "dash" });
-                                } else if is_alt && unity.alt_pressed_alone {
-                                    unity.alt_pressed_alone = false;
-                                    shell_trigger = Some("hud");
+                                } else if is_alt {
+                                    shell_trigger = Some(if unity.switcher_pending {
+                                        "switcher_commit"
+                                    } else if unity
+                                        .alt_tap_start
+                                        .is_some_and(|start| time.wrapping_sub(start) <= ALT_TAP_DURATION_MS)
+                                    {
+                                        "hud"
+                                    } else {
+                                        "alt_release"
+                                    });
+                                    unity.switcher_pending = false;
+                                    unity.alt_tap_start = None;
                                 }
                             }
                         }
@@ -239,7 +405,8 @@ impl Unity {
                 );
                 if let Some(action) = action {
                     self.execute_action(action);
-                } else if let Some(trigger) = shell_trigger {
+                }
+                if let Some(trigger) = shell_trigger {
                     self.emit_shell_action(trigger);
                 }
             }
@@ -247,22 +414,28 @@ impl Unity {
                 let output_geo = self.output_geometry();
                 let delta = event.delta();
                 let mut pos = self.pointer_location + delta;
-                pos.x = pos
-                    .x
-                    .clamp(output_geo.loc.x as f64, (output_geo.loc.x + output_geo.size.w - 1) as f64);
-                pos.y = pos
-                    .y
-                    .clamp(output_geo.loc.y as f64, (output_geo.loc.y + output_geo.size.h - 1) as f64);
+                pos.x = pos.x.clamp(
+                    output_geo.loc.x as f64,
+                    (output_geo.loc.x + output_geo.size.w - 1) as f64,
+                );
+                pos.y = pos.y.clamp(
+                    output_geo.loc.y as f64,
+                    (output_geo.loc.y + output_geo.size.h - 1) as f64,
+                );
                 self.pointer_location = pos;
-                if !locked {
-                    self.update_decoration_cursor(pos);
-                }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = if locked {
                     self.lock_surfaces
                         .first()
                         .map(|s| (s.wl_surface().clone(), Point::default()))
+                } else if self.overview.is_some() {
+                    if self.point_in_work_area(pos) {
+                        self.overview_pointer_motion(pos);
+                        None
+                    } else {
+                        self.shell_surface_under(pos)
+                    }
                 } else {
                     self.surface_under(pos)
                 };
@@ -286,6 +459,9 @@ impl Unity {
                     },
                 );
                 pointer.frame(self);
+                if !locked && self.overview.is_none() {
+                    self.update_decoration_cursor(pos);
+                }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let Some(output) = self.space.outputs().next() else {
@@ -297,9 +473,6 @@ impl Unity {
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 self.pointer_location = pos;
-                if !locked {
-                    self.update_decoration_cursor(pos);
-                }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
@@ -307,6 +480,13 @@ impl Unity {
                     self.lock_surfaces
                         .first()
                         .map(|s| (s.wl_surface().clone(), Point::default()))
+                } else if self.overview.is_some() {
+                    if self.point_in_work_area(pos) {
+                        self.overview_pointer_motion(pos);
+                        None
+                    } else {
+                        self.shell_surface_under(pos)
+                    }
                 } else {
                     self.surface_under(pos)
                 };
@@ -321,6 +501,9 @@ impl Unity {
                     },
                 );
                 pointer.frame(self);
+                if !locked && self.overview.is_none() {
+                    self.update_decoration_cursor(pos);
+                }
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -328,22 +511,71 @@ impl Unity {
                 let button = event.button_code();
                 let button_state = event.state();
 
-                if ButtonState::Pressed == button_state && !pointer.is_grabbed() && !locked {
+                const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
+                if self.overview.is_some() && !locked {
                     let pos = pointer.current_location();
-                    let alt_held = self
-                        .seat
-                        .get_keyboard()
-                        .is_some_and(|kb| kb.modifier_state().alt);
-                    const BTN_LEFT: u32 = 0x110;
-                    const BTN_RIGHT: u32 = 0x111;
+                    if self.point_in_work_area(pos) {
+                        if button_state == ButtonState::Pressed && button == BTN_LEFT {
+                            if let Some(idx) = self.overview_hit_test(pos) {
+                                if let Some(ref mut ov) = self.overview {
+                                    ov.selected_index = idx;
+                                }
+                                self.overview_commit();
+                            } else {
+                                self.exit_overview(true);
+                            }
+                        }
+                        return;
+                    }
+                    // Outside work_area (Panel / Launcher): only forward to Unity shell.
+                    if self.shell_surface_under(pos).is_none() {
+                        if button_state == ButtonState::Pressed && button == BTN_LEFT {
+                            self.exit_overview(true);
+                        }
+                        return;
+                    }
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
+                }
+                if button_state == ButtonState::Released && button == BTN_LEFT {
+                    if let Some((id, hit)) = self.pressed_decoration.take() {
+                        if let Some((window, current)) = self.decoration_under(pointer.current_location()) {
+                            if id == window_ext::window_id(&window) && current == hit {
+                                match hit {
+                                    DecoHit::Close => self.close_window(&window),
+                                    DecoHit::Minimize => self.minimize_window(&window),
+                                    DecoHit::Maximize => self.maximize_window(&window),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                if ButtonState::Pressed == button_state && !pointer.is_grabbed() && !locked {
+                    self.alt_tap_start = None;
+                    if self.super_pressed_alone {
+                        self.super_pressed_alone = false;
+                        self.emit_shell_action("super_cancel");
+                    }
+                    let pos = pointer.current_location();
+                    let alt_held = self.seat.get_keyboard().is_some_and(|kb| kb.modifier_state().alt);
 
                     // Classic Unity 7 / Compiz Alt+Left-Drag move & Alt+Right-Drag resize
                     // anywhere inside a window (works for both CSD Wayland and XWayland apps).
                     if self.handle_shortcuts && alt_held && (button == BTN_LEFT || button == BTN_RIGHT) {
-                        if let Some((window, loc)) = self
-                            .space
-                            .element_under(pos)
-                            .map(|(w, l)| (w.clone(), l))
+                        if let Some((window, loc)) =
+                            self.space.element_under(pos).map(|(w, l)| (w.clone(), l))
                         {
                             if !window_ext::window_is_override_redirect(&window)
                                 && !Unity::is_shell_window(&window)
@@ -394,24 +626,15 @@ impl Unity {
 
                     // Handle Unity 7 SSD titlebar / button / border clicks first.
                     if let Some((window, hit)) = self.decoration_under(pos) {
+                        if button != BTN_LEFT {
+                            return;
+                        }
                         self.focus_window(Some(window.clone()), serial);
                         let loc = self.space.element_location(&window).unwrap_or_default();
                         let size = window.geometry().size;
                         match hit {
-                            DecoHit::Close => {
-                                self.close_window(&window);
-                                return;
-                            }
-                            DecoHit::Minimize => {
-                                self.minimize_window(&window);
-                                return;
-                            }
-                            DecoHit::Maximize => {
-                                if window_ext::window_is_maximized(&window) {
-                                    self.unmaximize_window(&window);
-                                } else {
-                                    self.maximize_window(&window);
-                                }
+                            DecoHit::Close | DecoHit::Minimize | DecoHit::Maximize => {
+                                self.pressed_decoration = Some((window_ext::window_id(&window), hit));
                                 return;
                             }
                             DecoHit::Titlebar => {
@@ -481,10 +704,8 @@ impl Unity {
                         if let Some(keyboard) = self.seat.get_keyboard() {
                             keyboard.set_focus(self, Some(layer_surface), serial);
                         }
-                    } else if let Some((window, _loc)) = self
-                        .space
-                        .element_under(pos)
-                        .map(|(w, l)| (w.clone(), l))
+                    } else if let Some((window, _loc)) =
+                        self.space.element_under(pos).map(|(w, l)| (w.clone(), l))
                     {
                         if !window_ext::window_is_override_redirect(&window) {
                             self.focus_window(Some(window), serial);
@@ -506,14 +727,18 @@ impl Unity {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if self.overview.is_some() && !locked && self.point_in_work_area(self.pointer_location)
+                {
+                    return;
+                }
                 let source = event.source();
 
-                let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
-                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
-                });
-                let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
-                    event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.
-                });
+                let horizontal_amount = event
+                    .amount(Axis::Horizontal)
+                    .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.);
+                let vertical_amount = event
+                    .amount(Axis::Vertical)
+                    .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.);
                 let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
                 let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
 
@@ -546,5 +771,58 @@ impl Unity {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unity_shortcuts_respect_modifiers_and_direction() {
+        let mut mods = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_d),
+            Some(CompositorAction::ToggleShowDesktop)
+        ));
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_w),
+            Some(CompositorAction::ToggleSpread {
+                all_workspaces: false
+            })
+        ));
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_s),
+            Some(CompositorAction::ToggleExpo)
+        ));
+        mods.shift = true;
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_W),
+            Some(CompositorAction::ToggleSpread {
+                all_workspaces: true
+            })
+        ));
+        assert!(match_unity_shortcut(&mods, keysyms::KEY_S).is_none());
+        mods.shift = false;
+        mods.logo = false;
+        mods.alt = true;
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_Tab),
+            Some(CompositorAction::CycleFocus(false))
+        ));
+        mods.ctrl = true;
+        assert!(match_unity_shortcut(&mods, keysyms::KEY_Tab).is_none());
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_Left),
+            Some(CompositorAction::SwitchWorkspace(-1, 0))
+        ));
+        mods.shift = true;
+        assert!(matches!(
+            match_unity_shortcut(&mods, keysyms::KEY_Down),
+            Some(CompositorAction::MoveWindowWorkspace(0, 1))
+        ));
     }
 }

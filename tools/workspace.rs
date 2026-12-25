@@ -436,7 +436,7 @@ fn bundle() -> Result {
             .ok_or_else(|| format!("Missing {name}. Run ./unity-rs build"))?;
         files.push(src);
     }
-    for lock in [DESKTOP, SYSTEM] {
+    for lock in [DESKTOP, SYSTEM, wayland::RUNTIME] {
         fetch(lock)?;
         files.extend(entries(lock).map(|(_, n)| Path::new(CACHE).join(leaf(n))));
     }
@@ -455,15 +455,12 @@ fn bundle() -> Result {
     }
     run(hash.current_dir(dir).stdout(fs::File::create(&sums)?))?;
     let wayland_sum_file = dir.join("WAYLAND.sha256");
-    if let Ok(bin_path) = wayland::compositor_release() {
-        fs::copy(&bin_path, dir.join("unity-wayland"))?;
-        run(Command::new("sha256sum")
-            .arg("unity-wayland")
-            .current_dir(dir)
-            .stdout(fs::File::create(&wayland_sum_file)?))?;
-    } else {
-        fs::write(&wayland_sum_file, "")?;
-    }
+    let bin_path = wayland::compositor_release()?;
+    fs::copy(&bin_path, dir.join("unity-wayland"))?;
+    run(Command::new("sha256sum")
+        .arg("unity-wayland")
+        .current_dir(dir)
+        .stdout(fs::File::create(&wayland_sum_file)?))?;
     run(Command::new("rustc")
         .args([
             "--edition=2021",

@@ -54,6 +54,10 @@
 #include "launcher/SwitcherController.h"
 #include "launcher/SwitcherView.h"
 #include "panel/PanelController.h"
+#include "shortcuts/BaseWindowRaiserImp.h"
+#include "shortcuts/CompizShortcutModeller.h"
+#include "shortcuts/ShortcutController.h"
+#include "shortcuts/ShortcutHintPrivate.h"
 #include "shutdown/SessionController.h"
 #include "shutdown/SessionDBusManager.h"
 #include "services/panel-service-private.h"
@@ -62,6 +66,7 @@
 #include "unity-shared/BackgroundEffectHelper.h"
 #include "unity-shared/CairoTexture.h"
 #include "unity-shared/DashStyle.h"
+#include "unity-shared/DecorationStyle.h"
 #include "unity-shared/FontSettings.h"
 #include "unity-shared/InputMonitor.h"
 #include "unity-shared/KeyGrabber.h"
@@ -217,7 +222,9 @@ std::unique_ptr<nux::CairoGraphics> RenderWallpaperCairo(std::string const& path
   if (!pixbuf)
   {
     if (error)
+    {
       LOG_WARN(logger) << "Failed to load wallpaper '" << path << "': " << error.Message();
+    }
     return nullptr;
   }
 
@@ -429,6 +436,57 @@ private:
   bool show_live_backdrop_ = false;
 };
 
+// Use Unity's original hint categories, translated descriptions, timer and view.
+// The nested shell has no running Compiz plugins to query for key labels.
+void LoadShortcutLabels(shortcut::Model::Ptr const& model)
+{
+  namespace format = shortcut::impl;
+  using Type = shortcut::OptionType;
+  auto* source = g_settings_schema_source_get_default();
+  if (!source || !model)
+    return;
+  for (auto const& category : model->hints())
+  {
+    for (auto const& hint : category.second)
+    {
+      auto type = hint->type();
+      if (type != Type::COMPIZ_MOUSE && type != Type::COMPIZ_KEY && type != Type::COMPIZ_METAKEY)
+        continue;
+      std::string key = hint->arg2();
+      std::replace(key.begin(), key.end(), '_', '-');
+      auto* schema = g_settings_schema_source_lookup(source, ("org.compiz." + hint->arg1()).c_str(), TRUE);
+      if (!schema)
+        continue;
+      if (g_settings_schema_has_key(schema, key.c_str()))
+      {
+        std::string path = "/org/compiz/profiles/unity/plugins/" + hint->arg1() + "/";
+        glib::Object<GSettings> settings(g_settings_new_full(schema, nullptr, path.c_str()));
+        std::string binding = glib::String(g_settings_get_string(settings, key.c_str())).Str();
+        if (!binding.empty() && binding != "Disabled")
+        {
+          if (type == Type::COMPIZ_METAKEY && binding.find('>') != std::string::npos)
+            binding = format::GetMetaKey(binding);
+          auto label = type == Type::COMPIZ_MOUSE ?
+            format::FixMouseShortcut(format::FixShortcutFormat(binding)) : format::GetTranslatableLabel(binding);
+          hint->arg1 = format::ProperCase(label);
+          hint->type = Type::HARDCODED;
+        }
+      }
+      g_settings_schema_unref(schema);
+    }
+  }
+}
+
+struct ShortcutRaiser : shortcut::BaseWindowRaiserImp
+{
+  sigc::signal<void> raised;
+  void Raise(nux::ObjectPtr<nux::BaseWindow> window) override
+  {
+    BaseWindowRaiserImp::Raise(window);
+    raised.emit();
+  }
+};
+
 class UnityWaylandShell : public sigc::trackable
 {
 public:
@@ -457,6 +515,9 @@ public:
     if (auto* wt = nux::GetWindowThread())
       wt->SetLayout(bg_layout);
 
+    ExportWindowButtons();
+    decoration::Style::Get()->theme.changed.connect(
+        sigc::hide(sigc::mem_fun(this, &UnityWaylandShell::ExportWindowButtons)));
     SetupBackdropSettings();
     UpdateBackdrop(display_width, display_height);
     RefreshBlurBackdrop();
@@ -465,12 +526,18 @@ public:
     auto edge_barriers = std::make_shared<ui::EdgeBarrierController>();
     auto indicators = std::make_shared<WaylandIndicators>();
     auto key_grabber = std::make_shared<WaylandKeyGrabber>();
-    auto menu_manager = std::make_shared<menu::Manager>(indicators, key_grabber);
+    menu_manager = std::make_shared<menu::Manager>(indicators, key_grabber);
 
     launcher_controller = std::make_shared<launcher::Controller>(xdnd_manager, edge_barriers);
     panel_controller = std::make_shared<panel::Controller>(menu_manager, edge_barriers);
     dash_controller = std::make_shared<dash::Controller>();
     hud_controller = std::make_shared<hud::Controller>();
+
+    auto modeller = std::make_shared<shortcut::CompizModeller>();
+    LoadShortcutLabels(modeller->GetCurrentModel());
+    auto raiser = std::make_shared<ShortcutRaiser>();
+    raiser->raised.connect(sigc::mem_fun(this, &UnityWaylandShell::SyncShellRaised));
+    shortcut_controller = std::make_shared<shortcut::Controller>(raiser, modeller);
 
     switcher_controller = std::make_shared<switcher::Controller>();
     launcher_controller->icon_added.connect(
@@ -507,6 +574,9 @@ public:
     {
       wwm->shell_action_requested.connect(
           sigc::mem_fun(this, &UnityWaylandShell::OnShellActionRequested));
+      wwm->output_resized.connect(sigc::track_obj([this](int width, int height) {
+        OnScreenChanged(0, {nux::Geometry(0, 0, width, height)});
+      }, *this));
       wwm->backdrop_updated.connect(
           [this](int, int, uint32_t) { ScheduleBlurBackdropRefresh(); });
       wayland_appmenu_bridge =
@@ -553,6 +623,7 @@ public:
     session_controller.reset();
     session_dbus_manager.reset();
     session_manager.reset();
+    shortcut_controller.reset();
     switcher_controller.reset();
     hud_controller.reset();
     dash_controller.reset();
@@ -565,12 +636,62 @@ public:
   panel::Controller::Ptr panel_controller;
   dash::Controller::Ptr dash_controller;
   hud::Controller::Ptr hud_controller;
+  shortcut::Controller::Ptr shortcut_controller;
+  std::shared_ptr<menu::Manager> menu_manager;
   switcher::Controller::Ptr switcher_controller;
   session::Manager::Ptr session_manager;
   session::DBusManager::Ptr session_dbus_manager;
   session::Controller::Ptr session_controller;
 
 private:
+  // Match DecorationsDataPool's GTK theme lookup. Each row contains close,
+  // minimize and maximize as 24px premultiplied Cairo ARGB32 images.
+  void ExportWindowButtons()
+  {
+    auto* path = std::getenv("UNITY_WAYLAND_BACKDROP");
+    auto* wm = dynamic_cast<WaylandWindowManager*>(&WindowManager::Default());
+    if (!path || !wm)
+      return;
+    using State = decoration::WidgetState;
+    using Button = decoration::WindowButtonType;
+    auto const& style = decoration::Style::Get();
+    constexpr int side = 24;
+    nux::CairoGraphics atlas(CAIRO_FORMAT_ARGB32, side * 3, side * 6);
+    cairo_t* cr = atlas.GetInternalContext();
+    int y = 0;
+    for (auto state : {State::NORMAL, State::PRELIGHT, State::PRESSED,
+                       State::BACKDROP, State::BACKDROP_PRELIGHT, State::BACKDROP_PRESSED})
+    {
+      int x = 0;
+      for (auto button : {Button::CLOSE, Button::MINIMIZE, Button::MAXIMIZE})
+      {
+        auto file = style->WindowButtonFile(button, state);
+        glib::Object<GdkPixbuf> icon(gdk_pixbuf_new_from_file_at_size(file.c_str(), side, side, nullptr));
+        cairo_save(cr);
+        cairo_translate(cr, x, y);
+        if (icon)
+        {
+          gdk_cairo_set_source_pixbuf(cr, icon, 0, 0);
+          cairo_paint(cr);
+        }
+        else
+        {
+          cairo_translate(cr, 2, 2);
+          style->DrawWindowButton(button, state, cr, side - 4, side - 4);
+        }
+        cairo_restore(cr);
+        x += side;
+      }
+      y += side;
+    }
+    auto* surface = atlas.GetSurface();
+    cairo_surface_flush(surface);
+    auto bytes = reinterpret_cast<char const*>(cairo_image_surface_get_data(surface));
+    if (bytes && g_file_set_contents((std::string(path) + ".buttons").c_str(), bytes,
+                                     cairo_image_surface_get_stride(surface) * y, nullptr))
+      wm->ReloadButtons();
+  }
+
   void SetupBackdropSettings()
   {
     GSettingsSchemaSource* source = g_settings_schema_source_get_default();
@@ -617,8 +738,21 @@ private:
 
     // Seed backup_texture0_ from the wallpaper/Aubergine backdrop before the compositor
     // writes $UNITY_WAYLAND_BACKDROP so Dash/Panel/Launcher blur is active from frame 1.
-    if (cg && !has_live_backdrop_)
-      PopulateBlurBackdropFromCairo(*cg);
+    if (cg)
+    {
+      // The compositor needs a clean background for the blur pass while
+      // this shell's X11 window covers the live desktop.
+      auto* path = std::getenv("UNITY_WAYLAND_BACKDROP");
+      auto* wm = dynamic_cast<WaylandWindowManager*>(&WindowManager::Default());
+      auto* surface = cg->GetSurface();
+      cairo_surface_flush(surface);
+      auto bytes = reinterpret_cast<char const*>(cairo_image_surface_get_data(surface));
+      if (wm && path && bytes && g_file_set_contents((std::string(path) + ".wallpaper").c_str(),
+          bytes, static_cast<gssize>(cairo_image_surface_get_stride(surface)) * h, nullptr))
+        wm->ReloadWallpaper();
+      if (!has_live_backdrop_)
+        PopulateBlurBackdropFromCairo(*cg);
+    }
   }
 
   void ApplyBackgroundPaintLayer()
@@ -750,9 +884,11 @@ private:
     GLint prev_align = 4;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    GLint prev_texture = 0;
+    glGetIntegerv(target == GL_TEXTURE_RECTANGLE ? GL_TEXTURE_BINDING_RECTANGLE : GL_TEXTURE_BINDING_2D, &prev_texture);
     glBindTexture(target, tex->GetOpenGLID());
     glTexSubImage2D(target, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    glBindTexture(target, 0);
+    glBindTexture(target, prev_texture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
 
     BackgroundEffectHelper::ProcessDamage(nux::Geometry(0, 0, w, h));
@@ -831,6 +967,12 @@ private:
       last_backdrop_w_ = w;
       last_backdrop_h_ = h;
       last_backdrop_upload_us_ = g_get_monotonic_time();
+      if (shell_raised_)
+      {
+        ApplyBackgroundPaintLayer();
+        if (auto* wt = nux::GetWindowThread())
+          wt->RequestRedraw();
+      }
     }
   }
 
@@ -921,7 +1063,30 @@ private:
 
   void OnShellActionRequested(std::string const& action)
   {
-    if (action == "dash")
+    if (action == "super_press")
+    {
+      launcher_controller->HandleLauncherKeyPress(static_cast<int>(g_get_monotonic_time() / 1000));
+      shortcut_controller->Show();
+      return;
+    }
+    if (action == "super_release" || action == "super_cancel")
+    {
+      int now = static_cast<int>(g_get_monotonic_time() / 1000);
+      bool tap = action == "super_release" && launcher_controller->AboutToShowDash(true, now);
+      launcher_controller->HandleLauncherKeyRelease(tap, now);
+      shortcut_controller->Hide();
+      SyncShellRaised();
+      if (!tap)
+        return;
+    }
+    if (action == "alt_press" || action == "alt_release" || action == "hud" ||
+        action == "switcher_commit" || action == "close_overlays")
+    {
+      menu_manager->show_menus = (action == "alt_press");
+      if (action == "alt_press" || action == "alt_release")
+        return;
+    }
+    if (action == "dash" || action == "super_release")
     {
       if (switcher_controller && switcher_controller->Visible())
         switcher_controller->Hide(false);
@@ -1008,11 +1173,15 @@ private:
     }
     else if (action == "close_overlays")
     {
+      shortcut_controller->Hide();
       UBusManager::SendMessage(UBUS_OVERLAY_CLOSE_REQUEST);
       if (switcher_controller && switcher_controller->Visible())
         switcher_controller->Hide(false);
       if (session_controller && session_controller->Visible())
+      {
+        session_manager->CancelAction();
         session_controller->Hide();
+      }
       SyncShellRaised();
     }
     else
@@ -1025,6 +1194,7 @@ private:
   {
     bool const should_raise =
         !active_overlays_.empty() ||
+        (shortcut_controller && shortcut_controller->Visible()) ||
         (dash_controller && dash_controller->IsVisible()) ||
         (hud_controller && hud_controller->IsVisible()) ||
         (switcher_controller && switcher_controller->Visible()) ||
@@ -1061,6 +1231,7 @@ private:
         {
           if (geo.width != display_width || geo.height != display_height)
           {
+            has_live_backdrop_ = false;
             display_width = geo.width;
             display_height = geo.height;
             BackgroundEffectHelper::monitor_rect_ = nux::Geometry(0, 0, display_width, display_height);

@@ -13,4 +13,6 @@ usr/share/man/*/unity.1
 usr/share/compiz
 usr/share/compizconfig
 usr/share/locale
+usr/share/unity-wayland/xdg-config/gtk-3.0/settings.ini
+usr/share/unity-wayland/xdg-config/gtk-4.0/settings.ini
 usr/share/wayland-sessions/unity-wayland.desktop

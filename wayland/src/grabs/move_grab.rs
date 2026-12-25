@@ -66,7 +66,8 @@ impl PointerGrab<Unity> for MoveSurfaceGrab {
             let wa = data.work_area();
             let loc = handle.current_location();
             let edge_thresh = 8.0;
-            if data.ssd_enabled {
+            let delta = loc - self.start_data.location;
+            if data.ssd_enabled && delta.x.abs().max(delta.y.abs()) >= 3.0 {
                 if loc.y <= wa.loc.y as f64 + edge_thresh {
                     data.maximize_window(&self.window);
                 } else if loc.x <= wa.loc.x as f64 + edge_thresh {

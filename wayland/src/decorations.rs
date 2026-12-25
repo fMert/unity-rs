@@ -33,9 +33,11 @@ const CORNER_RADIUS: i32 = 6;
 const BTN_RADIUS: i32 = 7;
 const BTN_Y: i32 = TITLEBAR_HEIGHT / 2;
 const BTN_CLOSE_X: i32 = 16;
-const BTN_MIN_X: i32 = 36;
-const BTN_MAX_X: i32 = 56;
-const TITLE_LEFT_X: i32 = 76;
+const BTN_MIN_X: i32 = 40;
+const BTN_MAX_X: i32 = 64;
+const TITLE_LEFT_X: i32 = 82;
+const ICON: usize = 24;
+pub const ATLAS_BYTES: usize = ICON * ICON * 3 * 6 * 4;
 
 static TITLE_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
 
@@ -74,6 +76,7 @@ pub struct CachedDeco {
     pub height: i32,
     pub active: bool,
     pub title: String,
+    button_state: Option<(DecoHit, bool)>,
     pub titlebar: MemoryRenderBuffer,
     pub border_side: MemoryRenderBuffer,
     pub border_bottom: MemoryRenderBuffer,
@@ -157,7 +160,10 @@ pub fn hit_test(
     }
 
     if y >= top && y < client_top && x >= left && x <= right {
-        let rx = x - left;
+        if win_size.w + BORDER_WIDTH * 2 < BTN_MAX_X + BTN_RADIUS + 8 {
+            return Some(DecoHit::Titlebar);
+        }
+        let rx = x - left + BORDER_WIDTH as f64;
         let ry = y - top;
         let r2 = ((BTN_RADIUS + 2) * (BTN_RADIUS + 2)) as f64;
         for (bx, hit) in [
@@ -211,12 +217,11 @@ fn draw_circle_button(
     buf: &mut [u8],
     stride: usize,
     cx: i32,
-    cy: i32,
-    r: i32,
     top_rgb: [u8; 3],
     bot_rgb: [u8; 3],
     ring_rgb: [u8; 3],
 ) {
+    let (cy, r) = (BTN_Y, BTN_RADIUS);
     let rf = r as f32;
     for dy in -r..=r {
         for dx in -r..=r {
@@ -306,7 +311,7 @@ fn draw_title_text(
                 }
                 let px = bx + gx as i32;
                 let py = by + gy as i32;
-                if px >= TITLE_LEFT_X && px < width - 8 && py >= 2 && py < TITLEBAR_HEIGHT - 2 {
+                if px >= TITLE_LEFT_X && px < width - 8 && (2..TITLEBAR_HEIGHT - 2).contains(&py) {
                     if active {
                         blend_pixel(buf, stride, px, py + 1, [shadow[0], shadow[1], shadow[2], a / 2]);
                     }
@@ -320,7 +325,7 @@ fn draw_title_text(
 }
 
 /// Rasterize Unity 7 Yaru/Ambiance titlebar into an ABGR8888 (RGBA byte-order) buffer.
-pub fn rasterize_titlebar(width: i32, active: bool, title: &str) -> Vec<u8> {
+fn rasterize_titlebar(width: i32, active: bool, title: &str, atlas: &[u8], button_state: Option<(DecoHit, bool)>) -> Vec<u8> {
     let w = width.max(1);
     let h = TITLEBAR_HEIGHT;
     let stride = (w as usize) * 4;
@@ -370,7 +375,29 @@ pub fn rasterize_titlebar(width: i32, active: bool, title: &str) -> Vec<u8> {
         }
     }
 
-    if w >= BTN_MAX_X + BTN_RADIUS + 8 {
+    if w >= BTN_MAX_X + BTN_RADIUS + 8 && atlas.len() == ATLAS_BYTES {
+        let buttons = [(BTN_CLOSE_X, DecoHit::Close), (BTN_MIN_X, DecoHit::Minimize), (BTN_MAX_X, DecoHit::Maximize)];
+        for (col, (cx, hit)) in buttons.into_iter().enumerate() {
+            let state = match button_state {
+                Some((hover, pressed)) if hit == hover => 1 + usize::from(pressed),
+                _ => 0,
+            };
+            let row = state + if active { 0 } else { 3 };
+            for y in 0..ICON {
+                for x in 0..ICON {
+                    let src = ((row * ICON + y) * 3 * ICON + col * ICON + x) * 4;
+                    let dx = cx as usize + x - ICON / 2;
+                    let dy = BTN_Y as usize + y - ICON / 2;
+                    let dst = dy * stride + dx * 4;
+                    let inv = 255 - atlas[src + 3] as u16;
+                    for c in 0..3 {
+                        let value = atlas[src + 2 - c] as u16 + buf[dst + c] as u16 * inv / 255;
+                        buf[dst + c] = value.min(255) as u8;
+                    }
+                }
+            }
+        }
+    } else if w >= BTN_MAX_X + BTN_RADIUS + 8 {
         let glyph = if active {
             [0x2b, 0x29, 0x26, 255]
         } else {
@@ -382,8 +409,6 @@ pub fn rasterize_titlebar(width: i32, active: bool, title: &str) -> Vec<u8> {
                 &mut buf,
                 stride,
                 BTN_CLOSE_X,
-                BTN_Y,
-                BTN_RADIUS,
                 [0xec, 0x62, 0x33],
                 [0xd6, 0x45, 0x15],
                 [0x26, 0x25, 0x22],
@@ -393,8 +418,6 @@ pub fn rasterize_titlebar(width: i32, active: bool, title: &str) -> Vec<u8> {
                 &mut buf,
                 stride,
                 BTN_CLOSE_X,
-                BTN_Y,
-                BTN_RADIUS,
                 [0x54, 0x53, 0x4e],
                 [0x48, 0x47, 0x43],
                 [0x2b, 0x2a, 0x27],
@@ -410,12 +433,12 @@ pub fn rasterize_titlebar(width: i32, active: bool, title: &str) -> Vec<u8> {
         } else {
             ([0x4f, 0x4e, 0x49], [0x45, 0x44, 0x40], [0x2b, 0x2a, 0x27])
         };
-        draw_circle_button(&mut buf, stride, BTN_MIN_X, BTN_Y, BTN_RADIUS, btn_top, btn_bot, btn_ring);
+        draw_circle_button(&mut buf, stride, BTN_MIN_X, btn_top, btn_bot, btn_ring);
         for dx in -3..=3 {
             blend_pixel(&mut buf, stride, BTN_MIN_X + dx, BTN_Y + 1, glyph);
         }
 
-        draw_circle_button(&mut buf, stride, BTN_MAX_X, BTN_Y, BTN_RADIUS, btn_top, btn_bot, btn_ring);
+        draw_circle_button(&mut buf, stride, BTN_MAX_X, btn_top, btn_bot, btn_ring);
         for d in -3..=3 {
             blend_pixel(&mut buf, stride, BTN_MAX_X + d, BTN_Y - 3, glyph);
             blend_pixel(&mut buf, stride, BTN_MAX_X + d, BTN_Y + 3, glyph);
@@ -475,9 +498,10 @@ pub fn render_window_decorations(
     window: &Window,
     win_loc: Point<i32, Logical>,
     scale: Scale<f64>,
-    ssd_enabled: bool,
+    unity: &crate::Unity,
+    hovered: Option<(u64, DecoHit)>,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
-    if !should_decorate(window, ssd_enabled) {
+    if !should_decorate(window, unity.ssd_enabled) {
         return Vec::new();
     }
     let size = window.geometry().size;
@@ -490,13 +514,15 @@ pub fn render_window_decorations(
     }
 
     let meta = window_ext::WindowMeta::get_or_init(window);
+    let button_state = hovered.filter(|(id, hit)| *id == meta.id && matches!(hit, DecoHit::Close | DecoHit::Minimize | DecoHit::Maximize))
+        .map(|(_, hit)| (hit, unity.pressed_decoration == hovered));
     let mut guard = meta.inner.lock().unwrap();
     let needs_rebuild = match guard.deco_cache.as_ref() {
-        Some(c) => c.width != total_w || c.height != size.h || c.active != active || c.title != title,
+        Some(c) => c.width != total_w || c.height != size.h || c.active != active || c.title != title || c.button_state != button_state,
         None => true,
     };
     if needs_rebuild {
-        let title_bytes = rasterize_titlebar(total_w, active, &title);
+        let title_bytes = rasterize_titlebar(total_w, active, &title, &unity.button_atlas, button_state);
         let titlebar = MemoryRenderBuffer::from_slice(
             &title_bytes,
             Fourcc::Abgr8888,
@@ -520,6 +546,7 @@ pub fn render_window_decorations(
             height: size.h,
             active,
             title,
+            button_state,
             titlebar,
             border_side,
             border_bottom,
@@ -587,7 +614,7 @@ mod tests {
 
     #[test]
     fn rasterize_titlebar_paints_orange_active_close_button_and_utf8_title() {
-        let pixels = rasterize_titlebar(400, true, "Unity 7 — Türkçe Başlık");
+        let pixels = rasterize_titlebar(400, true, "Unity 7 — Türkçe Başlık", &[], None);
         assert_eq!(pixels.len(), (400 * TITLEBAR_HEIGHT * 4) as usize);
         let idx = ((BTN_Y - 4) as usize * 400 + BTN_CLOSE_X as usize) * 4;
         let (r, g, b, a) = (pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
@@ -604,6 +631,31 @@ mod tests {
                 }
             }
             assert!(text_pixels > 40, "expected bright titlebar glyph pixels, got {text_pixels}");
+        }
+    }
+
+    #[test]
+    fn narrow_titlebar_has_no_invisible_controls() {
+        let hit = hit_test((0, 30).into(), (50, 100).into(), (15.0, 16.0).into());
+        assert_eq!(hit, Some(DecoHit::Titlebar));
+    }
+
+    #[test]
+    fn atlas_selects_active_inactive_hover_and_pressed_rows() {
+        let mut atlas = vec![0; ATLAS_BYTES];
+        for (row, pixels) in atlas.chunks_mut(ICON * ICON * 3 * 4).enumerate() {
+            for pixel in pixels.chunks_mut(4) {
+                pixel.copy_from_slice(&[0, 0, row as u8, 255]);
+            }
+        }
+        for active in [true, false] {
+            let base = if active { 0 } else { 3 };
+            for (offset, state) in [None, Some((DecoHit::Close, false)), Some((DecoHit::Close, true))].into_iter().enumerate() {
+                let pixels = rasterize_titlebar(200, active, "", &atlas, state);
+                let red = |x| pixels[((BTN_Y * 200 + x) * 4) as usize];
+                assert_eq!(red(BTN_CLOSE_X), base + offset as u8);
+                assert_eq!(red(BTN_MIN_X), base);
+            }
         }
     }
 }

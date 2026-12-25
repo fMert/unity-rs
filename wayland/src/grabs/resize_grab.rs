@@ -150,8 +150,8 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
 
         let min_width = min_size.w.max(1);
         let min_height = min_size.h.max(1);
-        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w };
-        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h };
+        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w.max(min_width) };
+        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h.max(min_height) };
 
         self.last_window_size = Size::from((
             new_window_width.clamp(min_width, max_width),

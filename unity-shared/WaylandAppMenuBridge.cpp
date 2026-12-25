@@ -31,6 +31,9 @@
 #include <libdbusmenu-glib/menuitem.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -80,6 +83,53 @@ std::string FallbackLabelFromAppId(std::string const& app_id)
                          ? app_id.substr(dot + 1)
                          : app_id;
   return tail.empty() ? std::string("Application") : tail;
+}
+
+bool IsPositiveAsciiDigits(char const* s)
+{
+  if (!s || *s == '\0')
+    return false;
+  for (unsigned char const* p = reinterpret_cast<unsigned char const*>(s); *p != '\0'; ++p)
+  {
+    if (*p < '0' || *p > '9')
+      return false;
+  }
+  return true;
+}
+
+std::vector<unsigned long> ParseWindowIdsFromIntrospectXml(char const* xml)
+{
+  std::vector<unsigned long> ids;
+  if (!xml || xml[0] == '\0')
+    return ids;
+
+  GError* err = nullptr;
+  GDBusNodeInfo* info = g_dbus_node_info_new_for_xml(xml, &err);
+  if (err)
+    g_error_free(err);
+  if (!info)
+    return ids;
+
+  if (info->nodes)
+  {
+    for (GDBusNodeInfo** n = info->nodes; *n != nullptr; ++n)
+    {
+      char const* name = (*n)->path;
+      if (!IsPositiveAsciiDigits(name))
+        continue;
+
+      errno = 0;
+      char* end = nullptr;
+      unsigned long const val = std::strtoul(name, &end, 10);
+      if (errno == 0 && end && *end == '\0' && val > 0)
+        ids.push_back(val);
+    }
+  }
+  g_dbus_node_info_unref(info);
+
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
 }
 
 bool DbusmenuItemBoolProp(DbusmenuMenuitem* item, char const* prop, bool default_val)
@@ -368,6 +418,8 @@ struct AppMenuBridge::Impl
     // Path B: Native GTK3/GTK4 org.gtk.Menus + org.gtk.Actions
     bool gtk_probe_in_flight = false;
     std::string gtk_probed_app_id;
+    std::string gtk_bus_name;
+    std::string gtk_win_action_path;
     GDBusMenuModel* gtk_menubar = nullptr;
     gulong gtk_menubar_changed_id = 0;
     GDBusMenuModel* gtk_appmenu = nullptr;
@@ -468,6 +520,8 @@ struct AppMenuBridge::Impl
 
       gtk_probe_in_flight = false;
       gtk_probed_app_id.clear();
+      gtk_bus_name.clear();
+      gtk_win_action_path.clear();
     }
 
     void ClearAll()
@@ -492,8 +546,8 @@ struct AppMenuBridge::Impl
   Impl(indicator::Indicators::Ptr const& indicators, WaylandWindowManager& wm)
     : indicators_(indicators)
     , wm_(wm)
-    , alive_(std::make_shared<bool>(true))
     , cancellable_(g_cancellable_new())
+    , alive_(std::make_shared<bool>(true))
   {
     GError* err = nullptr;
     session_bus_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -735,7 +789,8 @@ struct AppMenuBridge::Impl
 
     // Retry Path B probe on focus if the app exported its D-Bus name after mapping.
     std::string service, path;
-    if (wm_.GetWindowAppMenu(wid, service, path))
+    if (wm_.GetWindowAppMenu(wid, service, path) &&
+        g_dbus_is_name(service.c_str()) && g_variant_is_object_path(path.c_str()))
     {
       RefreshWindow(wid);
       return;
@@ -758,7 +813,8 @@ struct AppMenuBridge::Impl
 
     // Path A: org_kde_kwin_appmenu / com.canonical.dbusmenu
     std::string service, path;
-    if (wm_.GetWindowAppMenu(wid, service, path))
+    if (wm_.GetWindowAppMenu(wid, service, path) &&
+        g_dbus_is_name(service.c_str()) && g_variant_is_object_path(path.c_str()))
     {
       state.ClearGtkMenu();
 
@@ -766,6 +822,7 @@ struct AppMenuBridge::Impl
       {
         state.ClearDbusmenu();
         state.entries.clear();
+        ScheduleSync();
         state.dbusmenu_service = service;
         state.dbusmenu_path = path;
 
@@ -819,6 +876,7 @@ struct AppMenuBridge::Impl
     {
       state.ClearGtkMenu();
       state.entries.clear();
+      ScheduleSync();
       state.gtk_probed_app_id = app_id;
       StartGtkProbe(wid, app_id);
     }
@@ -950,8 +1008,10 @@ struct AppMenuBridge::Impl
 
       std::weak_ptr<indicator::Entry> weak_entry = entry;
       entry->on_show_menu.connect(
-          [this, wid, weak_entry](std::string const& eid, unsigned, int x, int y, unsigned) {
-            ScheduleShowMenu(wid, eid, weak_entry, x, y);
+          [this, alive = std::weak_ptr<bool>(alive_), wid, weak_entry](std::string const& eid, unsigned, int x, int y, unsigned) {
+            auto guard = alive.lock();
+            if (guard && *guard)
+              ScheduleShowMenu(wid, eid, weak_entry, x, y);
           });
 
       state.dm_entry_items[entry_id] = DBUSMENU_MENUITEM(g_object_ref(item));
@@ -1116,6 +1176,84 @@ struct AppMenuBridge::Impl
     ctx->impl->RebuildGtkMenuEntries(ctx->wid);
   }
 
+  struct GtkWindowIntrospectCtx
+  {
+    Impl* impl;
+    std::weak_ptr<bool> alive;
+    Window wid;
+    std::string probed_app_id;
+    std::string bus_name;
+    std::string base_path;
+  };
+
+  static void OnGtkWindowIntrospectReply(GObject* source, GAsyncResult* res, gpointer user_data)
+  {
+    std::unique_ptr<GtkWindowIntrospectCtx> ctx(static_cast<GtkWindowIntrospectCtx*>(user_data));
+
+    GError* err = nullptr;
+    GVariant* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err)
+      g_error_free(err);
+
+    std::vector<unsigned long> ids;
+    if (reply)
+    {
+      gchar const* xml = nullptr;
+      g_variant_get(reply, "(&s)", &xml);
+      ids = ParseWindowIdsFromIntrospectXml(xml);
+      g_variant_unref(reply);
+    }
+
+    auto alive = ctx->alive.lock();
+    if (!alive || !*alive)
+      return;
+
+    ctx->impl->FinishGtkWindowIntrospect(
+        ctx->wid, ctx->probed_app_id, ctx->bus_name, ctx->base_path, ids);
+  }
+
+  void FinishGtkWindowIntrospect(Window wid,
+                                 std::string const& probed_app_id,
+                                 std::string const& bus_name,
+                                 std::string const& base_path,
+                                 std::vector<unsigned long> const& ids)
+  {
+    if (!session_bus_ || ids.empty())
+      return;
+
+    auto it = windows_.find(wid);
+    if (it == windows_.end())
+      return;
+
+    auto& state = *it->second;
+    if (state.dm_client || state.gtk_probed_app_id != probed_app_id || state.gtk_bus_name != bus_name)
+      return;
+
+    // 0-based ordinal of wid among currently tracked GTK windows sharing bus_name (ordered by wid).
+    std::size_t ordinal = 0;
+    for (auto const& kv : windows_)
+    {
+      auto const& other = *kv.second;
+      if (!other.dm_client && other.gtk_bus_name == bus_name && other.wid < wid)
+        ++ordinal;
+    }
+
+    unsigned long const chosen_id = (ordinal < ids.size()) ? ids[ordinal] : ids.back();
+    std::string const chosen_path = base_path + "/window/" + std::to_string(chosen_id);
+    if (chosen_path == state.gtk_win_action_path)
+      return;
+
+    if (state.gtk_win_actions)
+    {
+      g_object_unref(state.gtk_win_actions);
+      state.gtk_win_actions = nullptr;
+    }
+
+    state.gtk_win_action_path = chosen_path;
+    state.gtk_win_actions =
+        g_dbus_action_group_get(session_bus_, bus_name.c_str(), chosen_path.c_str());
+  }
+
   void FinishGtkProbe(Window wid,
                       std::string const& probed_app_id,
                       std::string const& bus_name,
@@ -1126,12 +1264,12 @@ struct AppMenuBridge::Impl
       return;
 
     auto& state = *it->second;
-    state.gtk_probe_in_flight = false;
 
     // Window switched to dbusmenu or changed app_id while probe was in flight.
     if (state.dm_client || state.gtk_probed_app_id != probed_app_id)
       return;
 
+    state.gtk_probe_in_flight = false;
     if (!has_owner || !session_bus_ || bus_name.empty())
       return;
 
@@ -1140,10 +1278,31 @@ struct AppMenuBridge::Impl
     std::string const appmenu_path = base_path + "/menus/appmenu";
     std::string const win_action_path = base_path + "/window/1";
 
+    state.gtk_bus_name = bus_name;
+    state.gtk_win_action_path = win_action_path;
     state.gtk_menubar = g_dbus_menu_model_get(session_bus_, bus_name.c_str(), menubar_path.c_str());
     state.gtk_appmenu = g_dbus_menu_model_get(session_bus_, bus_name.c_str(), appmenu_path.c_str());
     state.gtk_app_actions = g_dbus_action_group_get(session_bus_, bus_name.c_str(), base_path.c_str());
     state.gtk_win_actions = g_dbus_action_group_get(session_bus_, bus_name.c_str(), win_action_path.c_str());
+
+    // Asynchronously discover the exact /window/<id> action group for multi-window GTK apps,
+    // while keeping /window/1 attached immediately as a working fallback.
+    auto* introspect_ctx = new GtkWindowIntrospectCtx{
+        this, alive_, wid, probed_app_id, bus_name, base_path};
+    std::string const window_parent_path = base_path + "/window";
+    g_dbus_connection_call(
+        session_bus_,
+        bus_name.c_str(),
+        window_parent_path.c_str(),
+        "org.freedesktop.DBus.Introspectable",
+        "Introspect",
+        nullptr,
+        G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1000,
+        cancellable_,
+        OnGtkWindowIntrospectReply,
+        introspect_ctx);
 
     if (state.gtk_menubar)
     {
@@ -1227,8 +1386,10 @@ struct AppMenuBridge::Impl
 
       std::weak_ptr<indicator::Entry> weak_entry = entry;
       entry->on_show_menu.connect(
-          [this, wid, weak_entry](std::string const& eid, unsigned, int x, int y, unsigned) {
-            ScheduleShowMenu(wid, eid, weak_entry, x, y);
+          [this, alive = std::weak_ptr<bool>(alive_), wid, weak_entry](std::string const& eid, unsigned, int x, int y, unsigned) {
+            auto guard = alive.lock();
+            if (guard && *guard)
+              ScheduleShowMenu(wid, eid, weak_entry, x, y);
           });
 
       GtkEntryTarget target;

@@ -121,6 +121,8 @@ pub struct Unity {
     pub foreign_toplevels: HashMap<u64, ForeignToplevelHandle>,
     pub idle_inhibitors: Vec<WlSurface>,
     pub session_locked: bool,
+    pub pending_lock: Option<smithay::wayland::session_lock::SessionLocker>,
+    pub lock_client: Option<ClientId>,
     pub lock_surfaces: Vec<LockSurface>,
     pub shortcut_inhibitors: Vec<KeyboardShortcutsInhibitor>,
 
@@ -135,7 +137,7 @@ pub struct Unity {
 
     // Unity 7 WM state
     pub work_area_override: Option<Rectangle<i32, Logical>>,
-    pub minimized_windows: Vec<Window>,
+    pub minimized_windows: Vec<(Window, Point<i32, Logical>)>,
     pub workspace: (u8, u8),
     pub hidden_workspace_windows: Vec<(Window, Point<i32, Logical>)>,
     pub show_desktop: bool,
@@ -145,12 +147,18 @@ pub struct Unity {
     pub ssd_enabled: bool,
     pub shell_raised: bool,
     pub backdrop_path: PathBuf,
+    pub wallpaper: Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
+    pub backdrop_dirty: bool,
     pub backdrop_gen: u32,
     pub last_backdrop_export: Option<Instant>,
     pub last_titlebar_click: Option<(u64, Instant)>,
     pub super_pressed_alone: bool,
-    pub alt_pressed_alone: bool,
-    pub super_press_time: Option<Instant>,
+    pub alt_tap_start: Option<u32>,
+    pub intercepted_keys: std::collections::HashSet<smithay::input::keyboard::Keycode>,
+    pub switcher_pending: bool,
+    pub button_atlas: Vec<u8>,
+    pub pressed_decoration: Option<(u64, crate::decorations::DecoHit)>,
+    pub overview: Option<crate::overview::OverviewState>,
 }
 
 impl Unity {
@@ -198,11 +206,12 @@ impl Unity {
         let xdg_toplevel_icon_state = XdgToplevelIconManager::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         crate::handlers::appmenu::AppMenuManagerState::init(&dh);
+        crate::handlers::gtk_shell::GtkShellState::init(&dh);
         let popups = PopupManager::default();
 
         let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .ok_or("XDG_RUNTIME_DIR is unset")?;
         let backdrop_path =
             runtime_dir.join(format!("unity-wayland-backdrop-{}.rgba", std::process::id()));
 
@@ -212,7 +221,7 @@ impl Unity {
 
         let space = Space::default();
         let socket_name = Self::init_wayland_listener(display, event_loop)?;
-        let ipc = IpcServer::bind(event_loop).ok();
+        let ipc = if handle_shortcuts { Some(IpcServer::bind(event_loop, &runtime_dir)?) } else { None };
 
         Ok(Self {
             dirty: true,
@@ -263,6 +272,8 @@ impl Unity {
             foreign_toplevels: HashMap::new(),
             idle_inhibitors: Vec::new(),
             session_locked: false,
+            pending_lock: None,
+            lock_client: None,
             lock_surfaces: Vec::new(),
             shortcut_inhibitors: Vec::new(),
 
@@ -285,11 +296,17 @@ impl Unity {
             shell_raised: false,
             backdrop_path,
             backdrop_gen: 0,
+            wallpaper: None,
+            backdrop_dirty: false,
             last_backdrop_export: None,
             last_titlebar_click: None,
             super_pressed_alone: false,
-            alt_pressed_alone: false,
-            super_press_time: None,
+            alt_tap_start: None,
+            intercepted_keys: Default::default(),
+            switcher_pending: false,
+            button_atlas: Vec::new(),
+            pressed_decoration: None,
+            overview: None,
         })
     }
 
@@ -374,10 +391,74 @@ impl Unity {
         self.output_geometry()
     }
 
+    pub fn reflow_windows(&mut self) {
+        let screen = self.output_geometry();
+        let work = self.work_area();
+        let windows: Vec<_> = self.space.elements().cloned().collect();
+        for win in windows {
+            let target = if Self::is_shell_window(&win) || window_ext::window_is_fullscreen(&win) {
+                screen
+            } else if window_ext::window_is_maximized(&win) {
+                work
+            } else {
+                continue;
+            };
+            if let Some(top) = win.toplevel() {
+                top.with_pending_state(|s| s.size = Some(target.size));
+                top.send_pending_configure();
+            } else if let Some(x11) = win.x11_surface() {
+                if x11.geometry() != target { let _ = x11.configure(target); }
+            }
+            self.reposition(&win, target.loc);
+            self.emit_ipc_event("geometry_changed", Some(&win));
+        }
+        self.dirty = true;
+    }
+
+    pub fn all_windows(&self) -> impl Iterator<Item = &Window> {
+        self.space.elements().chain(
+            self.minimized_windows.iter().chain(&self.hidden_workspace_windows).map(|(w, _)| w)
+        )
+    }
+
+    pub fn window_location(&self, window: &Window) -> Point<i32, Logical> {
+        self.space.element_location(window).or_else(|| {
+            self.minimized_windows.iter().chain(&self.hidden_workspace_windows)
+                .find(|(w, _)| w == window).map(|(_, loc)| *loc)
+        }).unwrap_or_default()
+    }
+
+    pub fn forget_window(&mut self, window: &Window) {
+        let mapped = self.space.element_location(window).is_some();
+        self.space.unmap_elem(window);
+        self.minimized_windows.retain(|(w, _)| w != window);
+        self.hidden_workspace_windows.retain(|(w, _)| w != window);
+        self.show_desktop_windows.retain(|w| w != window);
+        if !window_ext::window_is_override_redirect(window) && !Self::is_shell_window(window) {
+            self.untrack_foreign_toplevel(window);
+            self.emit_ipc_event("window_unmapped", Some(window));
+            self.sync_overview_after_window_change();
+            if mapped && !self.shell_raised && self.overview.is_none() {
+                self.refocus_top_window();
+            }
+        }
+        self.dirty = true;
+    }
+
+    // Smithay map_element always raises, even for a configure notification.
+    pub fn reposition(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        if self.space.element_location(window) == Some(loc) { return; }
+        let above: Vec<_> = self.space.elements().rev().take_while(|w| *w != window).cloned().collect();
+        self.space.map_element(window.clone(), loc, false);
+        for other in above.iter().rev() {
+            self.space.raise_element(other, false);
+        }
+    }
+
     pub fn find_window_by_id(&self, id: u64) -> Option<Window> {
         self.space
             .elements()
-            .find(|w| window_ext::window_id(w) == id)
+            .find(|w| window_ext::window_id(w) == id && !Self::is_shell_window(w) && !window_ext::window_is_override_redirect(w))
             .cloned()
     }
 
@@ -396,7 +477,7 @@ impl Unity {
     }
 
     pub fn track_foreign_toplevel(&mut self, window: &Window) {
-        if window_ext::window_is_override_redirect(window) {
+        if window_ext::window_is_override_redirect(window) || Self::is_shell_window(window) {
             return;
         }
         let id = window_ext::window_id(window);
@@ -446,7 +527,12 @@ impl Unity {
     /// Raise the Unity 7 shell overlay (Dash/HUD/Shortcuts) above all windows, or lower it
     /// back beneath normal application windows while keeping Launcher & Panel visible.
     pub fn set_shell_raised(&mut self, raised: bool) {
+        if self.session_locked { return; }
+        if raised && self.overview.is_some() {
+            self.exit_overview(false);
+        }
         self.shell_raised = raised;
+        self.backdrop_dirty = true;
         let shell = self
             .space
             .elements()
@@ -486,6 +572,18 @@ impl Unity {
     }
 
     pub fn focus_window(&mut self, target: Option<Window>, serial: Serial) {
+        if self.session_locked || target.as_ref().is_some_and(|w| Self::is_shell_window(w) && !self.shell_raised) {
+            return;
+        }
+        // An app opening behind Dash can become the next active window, but
+        // keyboard input must stay with the overlay until it closes.
+        if self.shell_raised && !target.as_ref().is_some_and(Self::is_shell_window) {
+            if let Some(win) = target {
+                self.space.raise_element(&win, false);
+            }
+            self.set_shell_raised(true);
+            return;
+        }
         let target_id = target.as_ref().map(window_ext::window_id);
         let mut raised_x11 = None;
         if let Some(ref win) = target {
@@ -547,10 +645,11 @@ impl Unity {
             });
             toplevel.send_pending_configure();
         } else if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_fullscreen(false);
             let _ = x11.set_maximized(true);
             let _ = x11.configure(target);
         }
-        self.space.map_element(window.clone(), target.loc, false);
+        self.reposition(window, target.loc);
         self.dirty = true;
         self.emit_ipc_event("window_updated", Some(window));
     }
@@ -570,7 +669,7 @@ impl Unity {
             }
         }
         if let Some(rect) = saved {
-            self.space.map_element(window.clone(), rect.loc, false);
+            self.reposition(window, rect.loc);
             window_ext::window_set_saved_geometry(window, None);
         }
         self.dirty = true;
@@ -599,7 +698,7 @@ impl Unity {
             let _ = x11.set_fullscreen(true);
             let _ = x11.configure(target);
         }
-        self.space.map_element(window.clone(), target.loc, true);
+        self.reposition(window, target.loc);
         self.dirty = true;
         self.emit_ipc_event("window_updated", Some(window));
     }
@@ -623,7 +722,7 @@ impl Unity {
             }
         }
         if let Some(rect) = target {
-            self.space.map_element(window.clone(), rect.loc, false);
+            self.reposition(window, rect.loc);
             if !window_ext::window_is_maximized(window) {
                 window_ext::window_set_saved_geometry(window, None);
             }
@@ -636,38 +735,32 @@ impl Unity {
         if window_ext::window_is_minimized(window) {
             return;
         }
-        if let Some(loc) = self.space.element_location(window) {
-            let size = window.geometry().size;
-            if window_ext::window_saved_geometry(window).is_none() && size.w > 0 && size.h > 0 {
-                window_ext::window_set_saved_geometry(window, Some(Rectangle::new(loc, size)));
-            }
-        }
+        let Some(loc) = self.space.element_location(window) else { return };
+        if Self::is_shell_window(window) || window_ext::window_is_override_redirect(window) { return; }
+        window.set_activated(false);
+        window_ext::window_send_pending_configure(window);
         window_ext::window_set_minimized_flag(window, true);
         self.space.unmap_elem(window);
-        self.minimized_windows.push(window.clone());
+        self.minimized_windows.push((window.clone(), loc));
         self.emit_ipc_event("window_updated", Some(window));
-        self.refocus_top_window();
+        if !self.shell_raised { self.refocus_top_window(); }
         self.dirty = true;
     }
 
     pub fn unminimize_window(&mut self, id: u64) -> bool {
-        let Some(pos) = self
-            .minimized_windows
-            .iter()
-            .position(|w| window_ext::window_id(w) == id)
-        else {
-            return false;
-        };
-        let window = self.minimized_windows.remove(pos);
+        let Some(pos) = self.minimized_windows.iter()
+            .position(|(w, _)| window_ext::window_id(w) == id) else { return false };
+        let (window, loc) = self.minimized_windows.remove(pos);
+        if self.show_desktop {
+            self.toggle_show_desktop();
+        }
+        let (col, row) = window_ext::window_workspace(&window);
+        self.switch_workspace(col, row);
         window_ext::window_set_minimized_flag(&window, false);
-        let loc = window_ext::window_saved_geometry(&window)
-            .map(|r| r.loc)
-            .unwrap_or_else(|| self.work_area().loc);
-        self.space.map_element(window.clone(), loc, true);
-        let serial = SERIAL_COUNTER.next_serial();
-        self.focus_window(Some(window.clone()), serial);
+        self.space.map_element(window.clone(), loc, false);
+        if window_ext::window_is_maximized(&window) || window_ext::window_is_fullscreen(&window) { self.reflow_windows(); }
         self.emit_ipc_event("window_updated", Some(&window));
-        self.dirty = true;
+        self.focus_window(Some(window), SERIAL_COUNTER.next_serial());
         true
     }
 
@@ -684,7 +777,7 @@ impl Unity {
             let _ = x11.set_fullscreen(false);
             let _ = x11.configure(rect);
         }
-        self.space.map_element(window.clone(), rect.loc, false);
+        self.reposition(window, rect.loc);
         self.dirty = true;
         self.emit_ipc_event("geometry_changed", Some(window));
     }
@@ -697,7 +790,12 @@ impl Unity {
                 window_ext::window_set_saved_geometry(window, Some(Rectangle::new(loc, size)));
             }
         }
-        let rect = window_ext::tile_rect(self.work_area(), zone);
+        let mut rect = window_ext::tile_rect(self.work_area(), zone);
+        if window_ext::window_is_decorated(window) && self.ssd_enabled {
+            let title = crate::decorations::TITLEBAR_HEIGHT;
+            rect.loc.y += title;
+            rect.size.h = (rect.size.h - title).max(1);
+        }
         self.move_resize_window(window, rect);
     }
 
@@ -710,7 +808,7 @@ impl Unity {
         let windows: Vec<Window> = self
             .space
             .elements()
-            .filter(|w| !window_ext::window_is_override_redirect(w))
+            .filter(|w| !window_ext::window_is_override_redirect(w) && !Self::is_shell_window(w))
             .cloned()
             .collect();
         if windows.len() < 2 {
@@ -734,7 +832,7 @@ impl Unity {
             let windows: Vec<Window> = self
                 .space
                 .elements()
-                .filter(|w| !window_ext::window_is_override_redirect(w))
+                .filter(|w| !window_ext::window_is_override_redirect(w) && !Self::is_shell_window(w))
                 .cloned()
                 .collect();
             self.show_desktop_windows = windows.clone();
@@ -743,12 +841,12 @@ impl Unity {
             }
             self.show_desktop = true;
         } else {
+            self.show_desktop = false;
             let restore = std::mem::take(&mut self.show_desktop_windows);
             for w in restore {
                 let id = window_ext::window_id(&w);
                 self.unminimize_window(id);
             }
-            self.show_desktop = false;
         }
         self.emit_ipc_event("show_desktop_changed", None);
         self.dirty = true;
@@ -762,14 +860,17 @@ impl Unity {
         if target == self.workspace {
             return;
         }
+        if self.show_desktop { self.toggle_show_desktop(); }
         // Hide current workspace windows.
         let current: Vec<(Window, Point<i32, Logical>)> = self
             .space
             .elements()
-            .filter(|w| !window_ext::window_is_override_redirect(w))
+            .filter(|w| !window_ext::window_is_override_redirect(w) && !Self::is_shell_window(w))
             .map(|w| (w.clone(), self.space.element_location(w).unwrap_or_default()))
             .collect();
         for (win, loc) in current {
+            win.set_activated(false);
+            window_ext::window_send_pending_configure(&win);
             self.space.unmap_elem(&win);
             self.hidden_workspace_windows.push((win, loc));
         }
@@ -786,9 +887,10 @@ impl Unity {
             }
         }
         self.hidden_workspace_windows = remaining;
+        self.reflow_windows();
 
-        self.refocus_top_window();
         self.emit_ipc_event("workspace_changed", None);
+        self.refocus_top_window();
         self.dirty = true;
     }
 
@@ -797,9 +899,12 @@ impl Unity {
             col.min(WORKSPACE_COLS - 1),
             row.min(WORKSPACE_ROWS - 1),
         );
+        if Self::is_shell_window(window) { return; }
         window_ext::window_set_workspace(window, target);
         if target != self.workspace {
             let loc = self.space.element_location(window).unwrap_or_default();
+            window.set_activated(false);
+            window_ext::window_send_pending_configure(window);
             self.space.unmap_elem(window);
             self.hidden_workspace_windows.push((window.clone(), loc));
             if follow {
@@ -814,11 +919,282 @@ impl Unity {
         self.dirty = true;
     }
 
+    pub fn enter_spread(&mut self, all_workspaces: bool, group: Option<Vec<u64>>) -> bool {
+        if self.session_locked {
+            return false;
+        }
+        if let Some(ref ids) = group {
+            if crate::overview::spread_candidates(self, true, Some(ids)).is_empty() {
+                return false;
+            }
+        }
+        if self.shell_raised {
+            self.emit_shell_action("close_overlays");
+            self.set_shell_raised(false);
+        }
+        if let Some(prev) = self.overview.take() {
+            match prev.kind {
+                crate::overview::OverviewKind::Expo => self.emit_expo_changed(false),
+                crate::overview::OverviewKind::Spread { group: prev_grp, .. } => {
+                    self.emit_spread_changed(false, prev_grp.is_some());
+                }
+            }
+        }
+        let for_group = group.is_some();
+        self.overview = Some(crate::overview::OverviewState {
+            kind: crate::overview::OverviewKind::Spread {
+                all_workspaces,
+                group,
+            },
+            selected_index: 0,
+        });
+        self.super_pressed_alone = false;
+        self.alt_tap_start = None;
+        self.switcher_pending = false;
+        self.pressed_decoration = None;
+        self.cursor_status = CursorImageStatus::default_named();
+        self.cursor_dirty = true;
+        self.emit_spread_changed(true, for_group);
+        self.dirty = true;
+        true
+    }
+
+    pub fn toggle_spread(&mut self, all_workspaces: bool) {
+        let same_active = matches!(
+            self.overview,
+            Some(crate::overview::OverviewState {
+                kind: crate::overview::OverviewKind::Spread {
+                    all_workspaces: active_all,
+                    group: None,
+                },
+                ..
+            }) if active_all == all_workspaces
+        );
+        if same_active {
+            self.exit_overview(true);
+        } else {
+            self.enter_spread(all_workspaces, None);
+        }
+    }
+
+    pub fn enter_expo(&mut self) {
+        if self.session_locked {
+            return;
+        }
+        if self.shell_raised {
+            self.emit_shell_action("close_overlays");
+            self.set_shell_raised(false);
+        }
+        if let Some(prev) = self.overview.take() {
+            match prev.kind {
+                crate::overview::OverviewKind::Spread { group, .. } => {
+                    self.emit_spread_changed(false, group.is_some());
+                }
+                crate::overview::OverviewKind::Expo => {}
+            }
+        }
+        let selected_index =
+            usize::from(self.workspace.1) * usize::from(WORKSPACE_COLS) + usize::from(self.workspace.0);
+        self.overview = Some(crate::overview::OverviewState {
+            kind: crate::overview::OverviewKind::Expo,
+            selected_index,
+        });
+        self.super_pressed_alone = false;
+        self.alt_tap_start = None;
+        self.switcher_pending = false;
+        self.pressed_decoration = None;
+        self.cursor_status = CursorImageStatus::default_named();
+        self.cursor_dirty = true;
+        self.emit_expo_changed(true);
+        self.dirty = true;
+    }
+
+    pub fn toggle_expo(&mut self) {
+        if matches!(
+            self.overview,
+            Some(crate::overview::OverviewState {
+                kind: crate::overview::OverviewKind::Expo,
+                ..
+            })
+        ) {
+            self.exit_overview(true);
+        } else {
+            self.enter_expo();
+        }
+    }
+
+    pub fn exit_overview(&mut self, refocus: bool) {
+        let Some(prev) = self.overview.take() else {
+            return;
+        };
+        match prev.kind {
+            crate::overview::OverviewKind::Spread { group, .. } => {
+                self.emit_spread_changed(false, group.is_some());
+            }
+            crate::overview::OverviewKind::Expo => {
+                self.emit_expo_changed(false);
+            }
+        }
+        self.cursor_status = CursorImageStatus::default_named();
+        self.cursor_dirty = true;
+        self.backdrop_dirty = true;
+        self.dirty = true;
+        if refocus && !self.session_locked && !self.shell_raised {
+            self.refocus_top_window();
+        }
+    }
+
+    pub fn sync_overview_after_window_change(&mut self) {
+        let Some(ref mut ov) = self.overview else {
+            return;
+        };
+        let crate::overview::OverviewKind::Spread {
+            all_workspaces,
+            ref group,
+        } = ov.kind
+        else {
+            return;
+        };
+        let all_ws = all_workspaces;
+        let grp = group.clone();
+        let count = crate::overview::spread_candidates(self, all_ws, grp.as_deref()).len();
+        if count == 0 {
+            self.exit_overview(true);
+        } else if let Some(ref mut ov) = self.overview {
+            ov.selected_index = ov.selected_index.min(count - 1);
+            self.dirty = true;
+        }
+    }
+
+    pub fn overview_navigate(&mut self, dir: crate::overview::NavDir) {
+        let Some(ov) = self.overview.clone() else {
+            return;
+        };
+        let next = match ov.kind {
+            crate::overview::OverviewKind::Expo => {
+                crate::overview::navigate_expo(ov.selected_index, WORKSPACE_COLS, WORKSPACE_ROWS, dir)
+            }
+            crate::overview::OverviewKind::Spread {
+                all_workspaces,
+                ref group,
+            } => {
+                let candidates =
+                    crate::overview::spread_candidates(self, all_workspaces, group.as_deref());
+                let items: Vec<_> = candidates
+                    .iter()
+                    .map(|w| (window_ext::window_id(w), w.geometry().size))
+                    .collect();
+                let (cols, tiles) = crate::overview::compute_spread_layout(self.work_area(), &items);
+                crate::overview::navigate_spread(ov.selected_index, tiles.len(), cols, dir)
+            }
+        };
+        if let Some(ref mut state_ov) = self.overview {
+            if state_ov.selected_index != next {
+                state_ov.selected_index = next;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn overview_hit_test(&self, pos: Point<f64, Logical>) -> Option<usize> {
+        let ov = self.overview.as_ref()?;
+        match &ov.kind {
+            crate::overview::OverviewKind::Expo => {
+                let cells = crate::overview::compute_expo_layout(
+                    self.work_area(),
+                    self.output_geometry().size,
+                    WORKSPACE_COLS,
+                    WORKSPACE_ROWS,
+                );
+                crate::overview::hit_test_expo(&cells, pos)
+            }
+            crate::overview::OverviewKind::Spread {
+                all_workspaces,
+                group,
+            } => {
+                let candidates =
+                    crate::overview::spread_candidates(self, *all_workspaces, group.as_deref());
+                let items: Vec<_> = candidates
+                    .iter()
+                    .map(|w| (window_ext::window_id(w), w.geometry().size))
+                    .collect();
+                let (_, tiles) = crate::overview::compute_spread_layout(self.work_area(), &items);
+                crate::overview::hit_test_spread(&tiles, pos)
+            }
+        }
+    }
+
+    pub fn overview_pointer_motion(&mut self, pos: Point<f64, Logical>) {
+        let hit = self.overview_hit_test(pos);
+        let desired_cursor = if hit.is_some() {
+            smithay::input::pointer::CursorIcon::Pointer
+        } else {
+            smithay::input::pointer::CursorIcon::Default
+        };
+        if !matches!(self.cursor_status, CursorImageStatus::Named(c) if c == desired_cursor) {
+            self.cursor_status = CursorImageStatus::Named(desired_cursor);
+            self.cursor_dirty = true;
+        }
+        if let (Some(idx), Some(ref mut ov)) = (hit, self.overview.as_mut()) {
+            if ov.selected_index != idx {
+                ov.selected_index = idx;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn overview_commit(&mut self) {
+        let Some(ov) = self.overview.clone() else {
+            return;
+        };
+        match ov.kind {
+            crate::overview::OverviewKind::Spread {
+                all_workspaces,
+                ref group,
+            } => {
+                let candidates =
+                    crate::overview::spread_candidates(self, all_workspaces, group.as_deref());
+                let target = candidates
+                    .get(ov.selected_index)
+                    .or_else(|| candidates.first())
+                    .cloned();
+                self.exit_overview(false);
+                if let Some(win) = target {
+                    let id = window_ext::window_id(&win);
+                    if !self.unminimize_window(id) {
+                        let (col, row) = window_ext::window_workspace(&win);
+                        self.switch_workspace(col, row);
+                        let serial = SERIAL_COUNTER.next_serial();
+                        self.focus_window(Some(win), serial);
+                    }
+                } else {
+                    self.refocus_top_window();
+                }
+            }
+            crate::overview::OverviewKind::Expo => {
+                let cols = usize::from(WORKSPACE_COLS);
+                let idx = ov
+                    .selected_index
+                    .min(cols * usize::from(WORKSPACE_ROWS) - 1);
+                let col = (idx % cols) as u8;
+                let row = (idx / cols) as u8;
+                let changed = (col, row) != self.workspace;
+                self.exit_overview(false);
+                if changed {
+                    self.switch_workspace(col, row);
+                } else {
+                    self.refocus_top_window();
+                }
+            }
+        }
+    }
+
     /// Hit-test across Overlay/Top layers -> Space windows -> Bottom/Background layers.
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.decoration_under(pos).is_some() { return None; }
         let output = self.space.outputs().next();
         if let Some(output) = output {
             let output_geo = self.space.output_geometry(output).unwrap_or_default();
@@ -871,6 +1247,8 @@ impl Unity {
 
 impl Drop for Unity {
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.backdrop_path.with_extension("rgba.buttons"));
+        let _ = std::fs::remove_file(self.backdrop_path.with_extension("rgba.wallpaper"));
         let _ = std::fs::remove_file(&self.backdrop_path);
         let _ = std::fs::remove_file(self.backdrop_path.with_extension("rgba.tmp"));
     }

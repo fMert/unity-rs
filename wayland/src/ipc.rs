@@ -9,6 +9,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size, SERIAL_COUNTER},
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::{ErrorKind, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -19,6 +20,35 @@ struct ClientConn {
     stream: UnixStream,
     read_buf: Vec<u8>,
     subscribed: bool,
+    pending: VecDeque<u8>,
+    closed: bool,
+}
+
+const MAX_COMMAND: usize = 16 * 1024;
+const MAX_PENDING: usize = 4 * 1024 * 1024;
+
+impl ClientConn {
+    fn enqueue(&mut self, message: &str) {
+        if self.closed || self.pending.len() + message.len() > MAX_PENDING {
+            self.closed = true;
+            return;
+        }
+        self.pending.extend(message.as_bytes());
+    }
+
+    fn flush(&mut self) {
+        while !self.pending.is_empty() && !self.closed {
+            match self.stream.write(self.pending.as_slices().0) {
+                Ok(0) => self.closed = true,
+                Ok(n) => {
+                    self.pending.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => self.closed = true,
+            }
+        }
+    }
 }
 
 pub struct IpcServer {
@@ -33,10 +63,7 @@ impl Drop for IpcServer {
 }
 
 impl IpcServer {
-    pub fn bind(event_loop: &mut EventLoop<'static, Unity>) -> Result<Self> {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+    pub fn bind(event_loop: &mut EventLoop<'static, Unity>, dir: &Path) -> Result<Self> {
         let socket_path = dir.join(format!("unity-wayland-wm-{}.sock", std::process::id()));
         if socket_path.exists() {
             let _ = fs::remove_file(&socket_path);
@@ -46,15 +73,22 @@ impl IpcServer {
         event_loop.handle().insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
             |_, listener, state| {
-                loop {
+                for _ in 0..128 {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(true);
+                            if stream.set_nonblocking(true).is_err() {
+                                continue;
+                            }
                             if let Some(ipc) = state.ipc.as_mut() {
+                                if ipc.clients.len() >= 128 {
+                                    continue;
+                                }
                                 ipc.clients.push(ClientConn {
                                     stream,
                                     read_buf: Vec::new(),
                                     subscribed: false,
+                                    pending: VecDeque::new(),
+                                    closed: false,
                                 });
                             }
                         }
@@ -79,6 +113,9 @@ impl IpcServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     Ping,
+    ReloadButtons,
+    ReloadWallpaper,
+    StartMove(u64),
     ListWindows,
     GetWorkArea,
     SetWorkArea { x: i32, y: i32, w: i32, h: i32 },
@@ -100,6 +137,11 @@ pub enum IpcCommand {
     MoveToWorkspace { id: u64, col: u8, row: u8 },
     RaiseShell(bool),
     TriggerShellAction(String),
+    InitiateSpread { all_workspaces: bool },
+    ScaleWindowGroup(Vec<u64>),
+    TerminateSpread,
+    InitiateExpo,
+    TerminateExpo,
 }
 
 pub fn json_escape(input: &str) -> String {
@@ -123,99 +165,167 @@ pub fn json_escape(input: &str) -> String {
     out
 }
 
-fn find_json_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = line[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+// Commands are flat objects with ASCII identifiers and scalar or flat u64-array arguments.
+// Reject nested objects, nested arrays, partial tokens, duplicate keys and narrowing conversions.
+fn identifier(value: &str) -> Option<&str> {
+    let name = value.strip_prefix('"')?.strip_suffix('"')?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(name)
 }
 
-fn find_json_i64(line: &str, key: &str) -> Option<i64> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = line[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'-')
-        .count();
-    if len == 0 {
+fn split_top_level_fields(body: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_array = false;
+    for (i, b) in body.bytes().enumerate() {
+        match b {
+            b'[' if !in_array => in_array = true,
+            b'[' => return None,
+            b']' if in_array => in_array = false,
+            b']' => return None,
+            b'{' | b'}' => return None,
+            b',' if !in_array => {
+                parts.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_array {
         return None;
     }
-    rest[..len].parse().ok()
+    parts.push(&body[start..]);
+    Some(parts)
 }
 
-fn find_json_bool(line: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = line[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
+fn parse_id_list(raw: &str) -> Option<Vec<u64>> {
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
     }
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let token = item.trim();
+        let val = token
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id != 0 && token == id.to_string())?;
+        if out.len() >= 256 {
+            return None;
+        }
+        out.push(val);
+    }
+    Some(out)
 }
 
 pub fn parse_command(line: &str) -> Option<IpcCommand> {
-    let op = find_json_str(line, "op")?;
+    let body = line.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut fields = HashMap::new();
+    for pair in split_top_level_fields(body)? {
+        let (key, value) = pair.split_once(':')?;
+        if fields.insert(identifier(key.trim())?, value.trim()).is_some() {
+            return None;
+        }
+    }
+    let op = identifier(fields.remove("op")?)?;
+    let number = |key: &str| {
+        let raw = *fields.get(key)?;
+        let digits = raw.strip_prefix('-').unwrap_or(raw);
+        if digits.len() > 1 && digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<i32>().ok()
+    };
+    let id = || {
+        fields
+            .get("id")?
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id != 0 && fields["id"] == id.to_string())
+    };
+    let coord = |key| number(key).filter(|n| i16::try_from(*n).is_ok());
+    let size = |key, min| number(key).filter(|n| (min..=65535).contains(n));
+    let workspace = |key| u8::try_from(number(key)?).ok();
+    let expected = match op {
+        "reload_wallpaper" | "reload_buttons" | "ping" | "list_windows" | "get_workarea" | "subscribe"
+        | "get_workspace" | "terminate_spread" | "initiate_expo" | "terminate_expo" => 0,
+        "set_workarea" => 4,
+        "move_resize" => 5,
+        "set_workspace" => 2,
+        "move_to_workspace" => 3,
+        "show_desktop" | "initiate_spread" if fields.is_empty() => 0,
+        _ => 1,
+    };
+    if fields.len() != expected {
+        return None;
+    }
     match op {
         "ping" => Some(IpcCommand::Ping),
+        "reload_buttons" => Some(IpcCommand::ReloadButtons),
+        "reload_wallpaper" => Some(IpcCommand::ReloadWallpaper),
+        "start_move" => Some(IpcCommand::StartMove(id()?)),
         "list_windows" => Some(IpcCommand::ListWindows),
         "get_workarea" => Some(IpcCommand::GetWorkArea),
         "set_workarea" => Some(IpcCommand::SetWorkArea {
-            x: find_json_i64(line, "x")? as i32,
-            y: find_json_i64(line, "y")? as i32,
-            w: find_json_i64(line, "w")? as i32,
-            h: find_json_i64(line, "h")? as i32,
+            x: coord("x")?,
+            y: coord("y")?,
+            w: size("w", 0)?,
+            h: size("h", 0)?,
         }),
         "subscribe" => Some(IpcCommand::Subscribe),
-        "activate" => Some(IpcCommand::Activate(find_json_i64(line, "id")? as u64)),
-        "close" => Some(IpcCommand::Close(find_json_i64(line, "id")? as u64)),
-        "maximize" => Some(IpcCommand::Maximize(find_json_i64(line, "id")? as u64)),
-        "unmaximize" => Some(IpcCommand::Unmaximize(find_json_i64(line, "id")? as u64)),
-        "minimize" => Some(IpcCommand::Minimize(find_json_i64(line, "id")? as u64)),
-        "unminimize" => Some(IpcCommand::Unminimize(find_json_i64(line, "id")? as u64)),
-        "fullscreen" => Some(IpcCommand::Fullscreen(find_json_i64(line, "id")? as u64)),
-        "unfullscreen" => Some(IpcCommand::Unfullscreen(find_json_i64(line, "id")? as u64)),
-        "raise" => Some(IpcCommand::Raise(find_json_i64(line, "id")? as u64)),
-        "lower" => Some(IpcCommand::Lower(find_json_i64(line, "id")? as u64)),
+        "activate" => Some(IpcCommand::Activate(id()?)),
+        "close" => Some(IpcCommand::Close(id()?)),
+        "maximize" => Some(IpcCommand::Maximize(id()?)),
+        "unmaximize" => Some(IpcCommand::Unmaximize(id()?)),
+        "minimize" => Some(IpcCommand::Minimize(id()?)),
+        "unminimize" => Some(IpcCommand::Unminimize(id()?)),
+        "fullscreen" => Some(IpcCommand::Fullscreen(id()?)),
+        "unfullscreen" => Some(IpcCommand::Unfullscreen(id()?)),
+        "raise" => Some(IpcCommand::Raise(id()?)),
+        "lower" => Some(IpcCommand::Lower(id()?)),
         "move_resize" => Some(IpcCommand::MoveResize {
-            id: find_json_i64(line, "id")? as u64,
-            x: find_json_i64(line, "x")? as i32,
-            y: find_json_i64(line, "y")? as i32,
-            w: find_json_i64(line, "w")? as i32,
-            h: find_json_i64(line, "h")? as i32,
+            id: id()?,
+            x: coord("x")?,
+            y: coord("y")?,
+            w: size("w", 1)?,
+            h: size("h", 1)?,
         }),
-        "show_desktop" => Some(IpcCommand::ShowDesktop(find_json_bool(line, "enabled"))),
+        "show_desktop" => Some(IpcCommand::ShowDesktop(if fields.is_empty() {
+            None
+        } else {
+            Some(fields.get("enabled")?.parse().ok()?)
+        })),
         "get_workspace" => Some(IpcCommand::GetWorkspace),
         "set_workspace" => Some(IpcCommand::SetWorkspace {
-            col: find_json_i64(line, "col")? as u8,
-            row: find_json_i64(line, "row")? as u8,
+            col: workspace("col")?,
+            row: workspace("row")?,
         }),
         "move_to_workspace" => Some(IpcCommand::MoveToWorkspace {
-            id: find_json_i64(line, "id")? as u64,
-            col: find_json_i64(line, "col")? as u8,
-            row: find_json_i64(line, "row")? as u8,
+            id: id()?,
+            col: workspace("col")?,
+            row: workspace("row")?,
         }),
-        "raise_shell" => Some(IpcCommand::RaiseShell(find_json_bool(line, "raised")?)),
+        "raise_shell" => Some(IpcCommand::RaiseShell(fields.get("raised")?.parse().ok()?)),
         "shell_action" => Some(IpcCommand::TriggerShellAction(
-            find_json_str(line, "action")?.to_string(),
+            identifier(fields.get("action")?)?.to_string(),
         )),
+        "initiate_spread" => Some(IpcCommand::InitiateSpread {
+            all_workspaces: if fields.is_empty() {
+                false
+            } else {
+                fields.get("all_workspaces")?.parse().ok()?
+            },
+        }),
+        "scale_window_group" => Some(IpcCommand::ScaleWindowGroup(parse_id_list(
+            fields.get("ids")?,
+        )?)),
+        "terminate_spread" => Some(IpcCommand::TerminateSpread),
+        "initiate_expo" => Some(IpcCommand::InitiateExpo),
+        "terminate_expo" => Some(IpcCommand::TerminateExpo),
         _ => None,
     }
 }
 
-pub fn format_window_json(
-    window: &Window,
-    loc: Point<i32, Logical>,
-    size: Size<i32, Logical>,
-) -> String {
+pub fn format_window_json(window: &Window, loc: Point<i32, Logical>, size: Size<i32, Logical>) -> String {
     let id = window_ext::window_id(window);
     let kind = window_ext::window_kind(window);
     let title = json_escape(&window_ext::window_title(window));
@@ -250,22 +360,8 @@ impl Unity {
     }
 
     pub fn emit_backdrop_updated(&mut self, w: i32, h: i32, gen: u32) {
-        let payload = format!(
-            "{{\"event\":\"backdrop_updated\",\"w\":{w},\"h\":{h},\"gen\":{gen}}}\n"
-        );
-        let Some(ipc) = self.ipc.as_mut() else {
-            return;
-        };
-        ipc.clients.retain_mut(|client| {
-            if !client.subscribed {
-                return true;
-            }
-            match client.stream.write_all(payload.as_bytes()) {
-                Ok(()) => true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-                Err(_) => false,
-            }
-        });
+        let payload = format!("{{\"event\":\"backdrop_updated\",\"w\":{w},\"h\":{h},\"gen\":{gen}}}\n");
+        self.broadcast(&payload);
     }
 
     pub fn emit_shell_action(&mut self, action: &str) {
@@ -273,24 +369,28 @@ impl Unity {
             "{{\"event\":\"shell_action\",\"action\":{}}}\n",
             json_escape(action)
         );
-        let Some(ipc) = self.ipc.as_mut() else {
-            return;
-        };
-        ipc.clients.retain_mut(|client| {
-            if !client.subscribed {
-                return true;
-            }
-            match client.stream.write_all(payload.as_bytes()) {
-                Ok(()) => true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-                Err(_) => false,
-            }
-        });
+        self.broadcast(&payload);
+    }
+
+    pub fn emit_spread_changed(&mut self, active: bool, for_group: bool) {
+        let payload = format!(
+            "{{\"event\":\"spread_changed\",\"active\":{active},\"for_group\":{for_group}}}\n"
+        );
+        self.broadcast(&payload);
+    }
+
+    pub fn emit_expo_changed(&mut self, active: bool) {
+        let payload = format!("{{\"event\":\"expo_changed\",\"active\":{active}}}\n");
+        self.broadcast(&payload);
     }
 
     pub fn emit_ipc_event(&mut self, event: &str, window: Option<&Window>) {
         let payload = if let Some(w) = window {
-            let loc = self.space.element_location(w).unwrap_or_default();
+            if Self::is_shell_window(w) || window_ext::window_is_override_redirect(w) {
+                return;
+            }
+            self.backdrop_dirty = true;
+            let loc = self.window_location(w);
             let size = w.geometry().size;
             format!(
                 "{{\"event\":\"{event}\",\"window\":{}}}\n",
@@ -298,120 +398,188 @@ impl Unity {
             )
         } else {
             let wa = self.work_area();
+            let screen = self.output_geometry();
             format!(
-                "{{\"event\":\"{event}\",\"workarea\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"show_desktop\":{},\"col\":{},\"row\":{}}}\n",
-                wa.loc.x, wa.loc.y, wa.size.w, wa.size.h, self.show_desktop, self.workspace.0, self.workspace.1
+                "{{\"event\":\"{event}\",\"workarea\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"show_desktop\":{},\"col\":{},\"row\":{},\"screen_w\":{},\"screen_h\":{}}}\n",
+                wa.loc.x, wa.loc.y, wa.size.w, wa.size.h, self.show_desktop, self.workspace.0, self.workspace.1, screen.size.w, screen.size.h
             )
         };
-        let Some(ipc) = self.ipc.as_mut() else {
-            return;
-        };
-        ipc.clients.retain_mut(|client| {
-            if !client.subscribed {
-                return true;
+        self.broadcast(&payload);
+    }
+
+    fn broadcast(&mut self, payload: &str) {
+        if let Some(ipc) = self.ipc.as_mut() {
+            for client in ipc.clients.iter_mut().filter(|c| c.subscribed) {
+                client.enqueue(payload);
             }
-            match client.stream.write_all(payload.as_bytes()) {
-                Ok(()) => true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-                Err(_) => false,
-            }
-        });
+        }
     }
 
     pub fn poll_ipc(&mut self) {
-        let Some(mut ipc) = self.ipc.take() else {
-            return;
-        };
-        let mut broadcast_payloads: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < ipc.clients.len() {
-            let mut buf = [0u8; 4096];
-            let mut closed = false;
-            loop {
-                match ipc.clients[i].stream.read(&mut buf) {
-                    Ok(0) => {
-                        closed = true;
-                        break;
-                    }
-                    Ok(n) => ipc.clients[i].read_buf.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        closed = true;
-                        break;
-                    }
-                }
+        if self.session_locked && self.overview.is_some() {
+            self.exit_overview(false);
+        }
+        let Some(ipc) = self.ipc.as_ref() else { return };
+        // Keep subscribers attached during command execution. Commands such as
+        // maximize and activate synchronously emit events back into this server.
+        for i in 0..ipc.clients.len() {
+            let client = &mut self.ipc.as_mut().unwrap().clients[i];
+            client.flush();
+            if client.closed {
+                continue;
             }
-            let mut responses = Vec::new();
-            while let Some(pos) = ipc.clients[i].read_buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = ipc.clients[i].read_buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&raw);
-                let line = line.trim();
-                if line.is_empty() {
+            let mut buf = [0u8; 4096];
+            let mut eof = false;
+            match client.stream.read(&mut buf) {
+                Ok(0) => eof = true,
+                Ok(n) => client.read_buf.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => {
+                    client.closed = true;
                     continue;
                 }
-                match parse_command(line) {
-                    Some(IpcCommand::Subscribe) => {
-                        ipc.clients[i].subscribed = true;
-                        responses.push("{\"ok\":true,\"subscribed\":true}\n".to_string());
-                    }
-                    Some(IpcCommand::TriggerShellAction(action)) => {
-                        broadcast_payloads.push(format!(
-                            "{{\"event\":\"shell_action\",\"action\":{}}}\n",
-                            json_escape(&action)
-                        ));
-                        responses.push("{\"ok\":true}\n".to_string());
-                    }
-                    Some(cmd) => {
-                        responses.push(self.execute_ipc_command(cmd));
-                    }
-                    None => {
-                        responses.push("{\"ok\":false,\"error\":\"invalid_command\"}\n".to_string());
-                    }
-                }
             }
-            for resp in responses {
-                if let Err(e) = ipc.clients[i].stream.write_all(resp.as_bytes()) {
-                    if e.kind() != ErrorKind::WouldBlock {
-                        closed = true;
-                        break;
-                    }
-                }
+            if client.read_buf.len() > MAX_COMMAND + buf.len() {
+                client.closed = true;
+                continue;
             }
-            if closed {
-                ipc.clients.swap_remove(i);
-            } else {
-                i += 1;
+            for _ in 0..64 {
+                let client = &mut self.ipc.as_mut().unwrap().clients[i];
+                let Some(end) = client.read_buf.iter().position(|&b| b == b'\n') else {
+                    client.closed |=
+                        client.read_buf.len() > MAX_COMMAND || (eof && client.pending.is_empty());
+                    break;
+                };
+                if client.closed || end > MAX_COMMAND {
+                    client.closed = true;
+                    break;
+                }
+                let cmd = std::str::from_utf8(&client.read_buf[..end])
+                    .ok()
+                    .and_then(parse_command);
+                client.read_buf.drain(..=end);
+                if cmd == Some(IpcCommand::Subscribe) {
+                    client.subscribed = true;
+                }
+                let response = match cmd {
+                    Some(cmd) => self.execute_ipc_command(cmd),
+                    None => "{\"ok\":false,\"error\":\"invalid_command\"}\n".to_string(),
+                };
+                self.ipc.as_mut().unwrap().clients[i].enqueue(&response);
             }
         }
-        for payload in broadcast_payloads {
-            ipc.clients.retain_mut(|client| {
-                if !client.subscribed {
-                    return true;
-                }
-                match client.stream.write_all(payload.as_bytes()) {
-                    Ok(()) => true,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-                    Err(_) => false,
-                }
-            });
-        }
-        self.ipc = Some(ipc);
+        self.ipc.as_mut().unwrap().clients.retain_mut(|c| {
+            c.flush();
+            !c.closed
+        });
     }
 
     fn execute_ipc_command(&mut self, cmd: IpcCommand) -> String {
+        if self.session_locked
+            && !matches!(
+                cmd,
+                IpcCommand::Ping
+                    | IpcCommand::Subscribe
+                    | IpcCommand::ListWindows
+                    | IpcCommand::GetWorkspace
+                    | IpcCommand::GetWorkArea
+            )
+        {
+            return "{\"ok\":false,\"error\":\"session_locked\"}\n".into();
+        }
         match cmd {
             IpcCommand::Ping => "{\"ok\":true,\"pong\":true}\n".to_string(),
+            IpcCommand::ReloadWallpaper => {
+                use smithay::backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer};
+                let path = self.backdrop_path.with_extension("rgba.wallpaper");
+                let size = self.output_geometry().size;
+                let length = (size.w as usize)
+                    .saturating_mul(size.h as usize)
+                    .saturating_mul(4);
+                let Ok(file) = fs::File::open(&path) else {
+                    return "{\"ok\":false}\n".into();
+                };
+                let _ = fs::remove_file(&path);
+                let mut bytes = Vec::new();
+                if length > 256 * 1024 * 1024
+                    || file.take(length as u64 + 1).read_to_end(&mut bytes).is_err()
+                    || bytes.len() != length
+                {
+                    return "{\"ok\":false}\n".into();
+                }
+                self.wallpaper = Some(MemoryRenderBuffer::from_slice(
+                    &bytes,
+                    Fourcc::Argb8888,
+                    (size.w, size.h),
+                    1,
+                    smithay::utils::Transform::Normal,
+                    None,
+                ));
+                self.backdrop_dirty = true;
+                self.dirty = true;
+                "{\"ok\":true}\n".into()
+            }
+            IpcCommand::ReloadButtons => {
+                let path = self.backdrop_path.with_extension("rgba.buttons");
+                let mut bytes = vec![0; crate::decorations::ATLAS_BYTES];
+                if fs::File::open(path)
+                    .and_then(|mut file| file.read_exact(&mut bytes))
+                    .is_err()
+                {
+                    return "{\"ok\":false}\n".into();
+                }
+                self.button_atlas = bytes;
+                for window in self.all_windows() {
+                    window_ext::WindowMeta::get_or_init(window)
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .deco_cache = None;
+                }
+                self.dirty = true;
+                "{\"ok\":true}\n".into()
+            }
+            IpcCommand::StartMove(id) => {
+                if let (Some(window), Some(pointer)) = (self.find_window_by_id(id), self.seat.get_pointer()) {
+                    if let Some(mut start_data) = pointer.grab_start_data() {
+                        if !self.session_locked
+                            && start_data.button == 0x110
+                            && start_data
+                                .focus
+                                .as_ref()
+                                .and_then(|(s, _)| self.find_window_by_surface(s))
+                                .is_some_and(|w| Self::is_shell_window(&w))
+                        {
+                            start_data.location = pointer.current_location();
+                            let initial_window_location = self.window_location(&window);
+                            let grab = crate::grabs::MoveSurfaceGrab {
+                                start_data,
+                                window,
+                                initial_window_location,
+                            };
+                            pointer.set_grab(
+                                self,
+                                grab,
+                                SERIAL_COUNTER.next_serial(),
+                                smithay::input::pointer::Focus::Clear,
+                            );
+                            return "{\"ok\":true}\n".into();
+                        }
+                    }
+                }
+                "{\"ok\":false,\"error\":\"no_panel_grab\"}\n".into()
+            }
             IpcCommand::ListWindows => {
                 let mut items = Vec::new();
                 for w in self.space.elements() {
-                    if window_ext::window_is_override_redirect(w) {
+                    if window_ext::window_is_override_redirect(w) || Self::is_shell_window(w) {
                         continue;
                     }
-                    let loc = self.space.element_location(w).unwrap_or_default();
+                    let loc = self.window_location(w);
                     items.push(format_window_json(w, loc, w.geometry().size));
                 }
-                for w in &self.minimized_windows {
-                    items.push(format_window_json(w, Point::default(), w.geometry().size));
+                for (w, loc) in &self.minimized_windows {
+                    items.push(format_window_json(w, *loc, w.geometry().size));
                 }
                 for (w, loc) in &self.hidden_workspace_windows {
                     items.push(format_window_json(w, *loc, w.geometry().size));
@@ -433,13 +601,21 @@ impl Unity {
                 } else {
                     self.work_area_override = None;
                 }
-                self.dirty = true;
+                self.reflow_windows();
+                self.emit_ipc_event("workarea_changed", None);
                 "{\"ok\":true}\n".to_string()
             }
             IpcCommand::Subscribe => "{\"ok\":true,\"subscribed\":true}\n".to_string(),
             IpcCommand::Activate(id) => {
-                if self.minimized_windows.iter().any(|w| window_ext::window_id(w) == id) {
-                    self.unminimize_window(id);
+                let workspace = self
+                    .hidden_workspace_windows
+                    .iter()
+                    .find(|(w, _)| window_ext::window_id(w) == id)
+                    .map(|(w, _)| window_ext::window_workspace(w));
+                if let Some((col, row)) = workspace {
+                    self.switch_workspace(col, row);
+                }
+                if self.unminimize_window(id) {
                     "{\"ok\":true}\n".to_string()
                 } else if let Some(w) = self.find_window_by_id(id) {
                     let serial = SERIAL_COUNTER.next_serial();
@@ -450,7 +626,11 @@ impl Unity {
                 }
             }
             IpcCommand::Close(id) => {
-                if let Some(w) = self.find_window_by_id(id) {
+                let win = self
+                    .all_windows()
+                    .find(|w| window_ext::window_id(w) == id && !Self::is_shell_window(w))
+                    .cloned();
+                if let Some(w) = win {
                     self.close_window(&w);
                     "{\"ok\":true}\n".to_string()
                 } else {
@@ -524,7 +704,7 @@ impl Unity {
                     let others: Vec<_> = self
                         .space
                         .elements()
-                        .filter(|e| window_ext::window_id(e) != id)
+                        .filter(|e| window_ext::window_id(e) != id && !Self::is_shell_window(e))
                         .cloned()
                         .collect();
                     self.space.map_element(w, loc, false);
@@ -539,6 +719,7 @@ impl Unity {
             }
             IpcCommand::MoveResize { id, x, y, w, h } => {
                 if let Some(win) = self.find_window_by_id(id) {
+                    window_ext::window_set_saved_geometry(&win, None);
                     self.move_resize_window(&win, Rectangle::new((x, y).into(), (w, h).into()));
                     "{\"ok\":true}\n".to_string()
                 } else {
@@ -584,6 +765,43 @@ impl Unity {
             }
             IpcCommand::TriggerShellAction(action) => {
                 self.emit_shell_action(&action);
+                "{\"ok\":true}\n".to_string()
+            }
+            IpcCommand::InitiateSpread { all_workspaces } => {
+                let active = self.enter_spread(all_workspaces, None);
+                format!("{{\"ok\":true,\"active\":{active}}}\n")
+            }
+            IpcCommand::ScaleWindowGroup(ids) => {
+                let active = self.enter_spread(true, Some(ids));
+                format!("{{\"ok\":true,\"active\":{active}}}\n")
+            }
+            IpcCommand::TerminateSpread => {
+                if matches!(
+                    self.overview,
+                    Some(crate::overview::OverviewState {
+                        kind: crate::overview::OverviewKind::Spread { .. },
+                        ..
+                    })
+                ) {
+                    self.exit_overview(true);
+                }
+                "{\"ok\":true}\n".to_string()
+            }
+            IpcCommand::InitiateExpo => {
+                self.enter_expo();
+                let active = self.overview.is_some();
+                format!("{{\"ok\":true,\"active\":{active}}}\n")
+            }
+            IpcCommand::TerminateExpo => {
+                if matches!(
+                    self.overview,
+                    Some(crate::overview::OverviewState {
+                        kind: crate::overview::OverviewKind::Expo,
+                        ..
+                    })
+                ) {
+                    self.exit_overview(true);
+                }
                 "{\"ok\":true}\n".to_string()
             }
         }
@@ -634,7 +852,11 @@ mod tests {
         );
         assert_eq!(
             parse_command(r#"{"op":"move_to_workspace","id":9,"col":1,"row":1}"#),
-            Some(IpcCommand::MoveToWorkspace { id: 9, col: 1, row: 1 })
+            Some(IpcCommand::MoveToWorkspace {
+                id: 9,
+                col: 1,
+                row: 1
+            })
         );
         assert_eq!(
             parse_command(r#"{"op":"raise_shell","raised":true}"#),
@@ -644,7 +866,95 @@ mod tests {
             parse_command(r#"{"op":"shell_action","action":"dash"}"#),
             Some(IpcCommand::TriggerShellAction("dash".into()))
         );
+        assert_eq!(
+            parse_command(r#"{"op":"initiate_spread","all_workspaces":false}"#),
+            Some(IpcCommand::InitiateSpread {
+                all_workspaces: false
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"initiate_spread","all_workspaces":true}"#),
+            Some(IpcCommand::InitiateSpread {
+                all_workspaces: true
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"initiate_spread"}"#),
+            Some(IpcCommand::InitiateSpread {
+                all_workspaces: false
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"scale_window_group","ids":[10,20,30]}"#),
+            Some(IpcCommand::ScaleWindowGroup(vec![10, 20, 30]))
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"scale_window_group","ids":[]}"#),
+            Some(IpcCommand::ScaleWindowGroup(vec![]))
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"terminate_spread"}"#),
+            Some(IpcCommand::TerminateSpread)
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"initiate_expo"}"#),
+            Some(IpcCommand::InitiateExpo)
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"terminate_expo"}"#),
+            Some(IpcCommand::TerminateExpo)
+        );
         assert_eq!(parse_command(r#"{"op":"unknown"}"#), None);
+    }
+
+    #[test]
+    fn rejects_invalid_or_ambiguous_commands() {
+        for line in [
+            r#"{"op":"close","id":-1}"#,
+            r#"{"op":"close","id":1.5}"#,
+            r#"{"op":"ping","op":"show_desktop"}"#,
+            r#"{"op":"ping"}junk"#,
+            r#"{"op":"set_workspace","col":256,"row":0}"#,
+            r#"{"op":"show_desktop","enabled":falsehood}"#,
+            r#"{"op":"move_resize","id":1,"x":2147483647,"y":0,"w":1,"h":1}"#,
+            r#"{"op":"move_resize","id":1,"x":0,"y":0,"w":-1,"h":1}"#,
+            r#"{"op":"scale_window_group","ids":[0]}"#,
+            r#"{"op":"scale_window_group","ids":[-1]}"#,
+            r#"{"op":"scale_window_group","ids":[[1]]}"#,
+            r#"{"op":"scale_window_group","ids":[1,2"}"#,
+            r#"{"op":"initiate_spread","all_workspaces":"yes"}"#,
+            r#"{"op":"initiate_expo","extra":1}"#,
+        ] {
+            assert_eq!(parse_command(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn preserves_frames_across_nonblocking_short_writes() {
+        let (stream, mut reader) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut client = ClientConn {
+            stream,
+            read_buf: Vec::new(),
+            subscribed: true,
+            pending: VecDeque::new(),
+            closed: false,
+        };
+        let body = "x".repeat(1024 * 1024) + "\n";
+        client.enqueue(&body);
+        client.flush();
+        client.enqueue("next\n");
+        let mut data = Vec::new();
+        for _ in 0..1024 {
+            let _ = reader.read_to_end(&mut data);
+            if client.pending.is_empty() {
+                break;
+            }
+            client.flush();
+        }
+        assert_eq!(data.len(), body.len() + 5);
+        assert!(data.starts_with(body.as_bytes()) && data.ends_with(b"next\n"));
     }
 
     #[test]

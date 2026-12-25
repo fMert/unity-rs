@@ -38,13 +38,17 @@ impl CompositorHandler for Unity {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
-    fn destroyed(&mut self, _: &WlSurface) {
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.lock_surfaces.retain(|lock| lock.wl_surface() != surface);
+        self.idle_inhibitors.retain(|s| s != surface);
+        self.idle_notifier_state.set_is_inhibited(!self.idle_inhibitors.is_empty());
         self.dirty = true;
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         self.dirty = true;
         on_commit_buffer_handler::<Self>(surface);
+        let mut resized = None;
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -56,8 +60,13 @@ impl CompositorHandler for Unity {
                 .find(|w| window_ext::window_matches_surface(w, &root))
                 .cloned();
             if let Some(window) = window {
+                if !Self::is_shell_window(&window) { self.backdrop_dirty = true; }
+                let old_size = window.geometry().size;
                 window.on_commit();
-                let needs_focus = !window_ext::window_is_override_redirect(&window)
+                if window.geometry().size != old_size {
+                    resized = Some(window.clone());
+                }
+                let needs_focus = !Self::is_shell_window(&window) && !window_ext::window_is_override_redirect(&window)
                     && window.geometry().size.w > 0
                     && self
                         .seat
@@ -104,6 +113,9 @@ impl CompositorHandler for Unity {
 
         xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
         resize_grab::handle_commit(&mut self.space, surface);
+        if let Some(window) = resized {
+            self.emit_ipc_event("geometry_changed", Some(&window));
+        }
     }
 }
 

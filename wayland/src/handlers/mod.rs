@@ -4,6 +4,7 @@
 
 pub mod appmenu;
 mod compositor;
+pub mod gtk_shell;
 mod protocols;
 mod xdg_shell;
 mod xwayland;
@@ -143,51 +144,29 @@ delegate_primary_selection!(Unity);
 
 impl XdgDecorationHandler for Unity {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        let mode = if self.ssd_enabled {
-            DecorationMode::ServerSide
-        } else {
-            DecorationMode::ClientSide
-        };
-        let win = self.find_window_by_surface(toplevel.wl_surface());
-        if let Some(win) = win {
-            window_ext::window_set_prefers_ssd(&win, mode == DecorationMode::ServerSide);
-        }
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(mode);
-        });
-        toplevel.send_pending_configure();
+        self.unset_mode(toplevel);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
-        let chosen = if self.ssd_enabled {
-            mode
-        } else {
-            DecorationMode::ClientSide
-        };
+        let chosen = if self.ssd_enabled { mode } else { DecorationMode::ClientSide };
         let win = self.find_window_by_surface(toplevel.wl_surface());
         if let Some(win) = win {
-            window_ext::window_set_prefers_ssd(&win, chosen == DecorationMode::ServerSide);
+            let ssd = chosen == DecorationMode::ServerSide;
+            window_ext::window_set_prefers_ssd(&win, ssd);
+            if ssd && !window_ext::window_is_maximized(&win) && !window_ext::window_is_fullscreen(&win) {
+                let mut loc = self.window_location(&win);
+                loc.y = loc.y.max(self.work_area().loc.y + crate::decorations::TITLEBAR_HEIGHT);
+                self.reposition(&win, loc);
+            }
+            self.emit_ipc_event("window_updated", Some(&win));
+            self.dirty = true;
         }
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(chosen);
-        });
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(chosen));
         toplevel.send_pending_configure();
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        let mode = if self.ssd_enabled {
-            DecorationMode::ServerSide
-        } else {
-            DecorationMode::ClientSide
-        };
-        let win = self.find_window_by_surface(toplevel.wl_surface());
-        if let Some(win) = win {
-            window_ext::window_set_prefers_ssd(&win, mode == DecorationMode::ServerSide);
-        }
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(mode);
-        });
-        toplevel.send_pending_configure();
+        self.request_mode(toplevel, DecorationMode::ServerSide);
     }
 }
 delegate_xdg_decoration!(Unity);

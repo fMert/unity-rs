@@ -15,7 +15,7 @@ use smithay::{
     delegate_xdg_foreign, delegate_xdg_toplevel_icon, delegate_xwayland_keyboard_grab,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel,
-        wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+        wayland_server::{protocol::{wl_output::WlOutput, wl_surface::WlSurface}, Resource},
     },
     utils::SERIAL_COUNTER,
     wayland::{
@@ -110,27 +110,51 @@ impl SessionLockHandler for Unity {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        if self.session_locked { return; }
+        self.lock_client = confirmation.ext_session_lock().client().map(|c| c.id());
+        self.pending_lock = Some(confirmation);
         self.session_locked = true;
+        self.super_pressed_alone = false;
+        self.alt_tap_start = None;
+        self.switcher_pending = false;
+        self.pressed_decoration = None;
+        self.last_titlebar_click = None;
+        self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        self.cursor_dirty = true;
+        let _ = std::fs::remove_file(&self.backdrop_path);
         self.lock_surfaces.clear();
         // Clear focus from underlying desktop applications immediately.
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(kb) = self.seat.get_keyboard() {
+            kb.unset_grab(self);
             kb.set_focus(self, None, serial);
         }
-        confirmation.lock();
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.unset_grab(self, serial, 0);
+            pointer.motion(self, None, &smithay::input::pointer::MotionEvent {
+                location: self.pointer_location, serial, time: 0,
+            });
+            pointer.frame(self);
+        }
         self.dirty = true;
-        self.emit_ipc_event("session_locked", None);
+
     }
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        self.lock_client = None;
+        self.pending_lock = None;
         self.lock_surfaces.clear();
+        self.backdrop_dirty = true;
         self.refocus_top_window();
         self.dirty = true;
         self.emit_ipc_event("session_unlocked", None);
     }
 
     fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
+        if !self.session_locked || !surface.wl_surface().client().is_some_and(|c| Some(c.id()) == self.lock_client) {
+            return;
+        }
         let out_size = self.output_geometry().size;
         surface.with_pending_state(|state| {
             state.size = Some((out_size.w.max(1) as u32, out_size.h.max(1) as u32).into());
@@ -186,7 +210,7 @@ delegate_keyboard_shortcuts_inhibit!(Unity);
 
 impl XWaylandKeyboardGrabHandler for Unity {
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
-        Some(surface.clone())
+        (!self.session_locked).then(|| surface.clone())
     }
 }
 delegate_xwayland_keyboard_grab!(Unity);
