@@ -15,8 +15,13 @@ use std::{
 const FALLBACK_FAVORITES: &[&str] = &[
     "org.gnome.Nautilus.desktop",
     "nemo.desktop",
+    "org.kde.dolphin.desktop",
     "firefox.desktop",
+    "org.mozilla.firefox.desktop",
     "org.gnome.Terminal.desktop",
+    "org.gnome.Ptyxis.desktop",
+    "org.gnome.Console.desktop",
+    "org.kde.konsole.desktop",
     "gnome-control-center.desktop",
     "unity-control-center.desktop",
     "xterm.desktop",
@@ -46,12 +51,15 @@ pub struct AppCatalog {
 impl AppCatalog {
     /// Scan standard Freedesktop application directories and load Unity Launcher favorites.
     pub fn load() -> Self {
-        let mut dirs = Vec::with_capacity(3);
+        let mut dirs = Vec::with_capacity(5);
         if let Some(home) = env::var_os("HOME") {
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            let home = PathBuf::from(home);
+            dirs.push(home.join(".local/share/applications"));
+            dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
         }
         dirs.push(PathBuf::from("/usr/local/share/applications"));
         dirs.push(PathBuf::from("/usr/share/applications"));
+        dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
 
         let locale = detect_locale();
         let apps = scan_application_dirs(&dirs, locale.as_deref());
@@ -188,24 +196,35 @@ impl AppCatalog {
     }
 }
 
-/// Resolve an icon name or absolute path across Unity, Yaru, Adwaita, hicolor, and pixmaps.
+/// Resolve an icon name or absolute path across Unity, Yaru, Adwaita, hicolor, Flatpak, and pixmaps.
 pub fn resolve_icon_path(icon_name: &str, preferred_size: u32) -> Option<PathBuf> {
-    const DIRECT_DIRS: &[&str] = &[
-        "/usr/share/unity/icons",
-        "/usr/share/themes/Yaru/unity",
+    let mut direct_dirs = vec![
+        PathBuf::from("/usr/share/unity/icons"),
+        PathBuf::from("/usr/share/themes/Yaru/unity"),
+        PathBuf::from("/usr/local/share/unity/icons"),
+        PathBuf::from("/usr/local/share/themes/Yaru/unity"),
     ];
-    const THEME_DIRS: &[&str] = &[
-        "/usr/share/icons/Yaru",
-        "/usr/share/icons/Adwaita",
-        "/usr/share/icons/hicolor",
+    let mut theme_dirs = vec![
+        PathBuf::from("/usr/share/icons/Yaru"),
+        PathBuf::from("/usr/share/icons/Adwaita"),
+        PathBuf::from("/usr/share/icons/hicolor"),
+        PathBuf::from("/usr/local/share/icons/hicolor"),
+        PathBuf::from("/var/lib/flatpak/exports/share/icons/hicolor"),
     ];
+    if let Some(home) = env::var_os("HOME") {
+        let local = PathBuf::from(home).join(".local/share");
+        direct_dirs.push(local.join("unity/icons"));
+        direct_dirs.push(local.join("themes/Yaru/unity"));
+        theme_dirs.push(local.join("icons/hicolor"));
+        theme_dirs.push(local.join("flatpak/exports/share/icons/hicolor"));
+    }
     const FALLBACK_DIRS: &[&str] = &["/usr/share/pixmaps"];
 
     resolve_icon_path_in(
         icon_name,
         preferred_size,
-        DIRECT_DIRS.iter().map(Path::new),
-        THEME_DIRS.iter().map(Path::new),
+        direct_dirs.iter().map(PathBuf::as_path),
+        theme_dirs.iter().map(PathBuf::as_path),
         FALLBACK_DIRS.iter().map(Path::new),
     )
 }
@@ -869,7 +888,13 @@ fn strip_field_codes(token: &str) -> Option<String> {
 fn wrap_in_terminal(args: &[String]) -> (String, Vec<String>) {
     let candidates: &[(&str, &str)] = &[
         ("gnome-terminal", "--"),
+        ("ptyxis", "--"),
+        ("kgx", "--"),
+        ("konsole", "-e"),
         ("x-terminal-emulator", "-e"),
+        ("foot", "--"),
+        ("alacritty", "-e"),
+        ("kitty", "--"),
         ("xterm", "-e"),
     ];
     for &(term, flag) in candidates {

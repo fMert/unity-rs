@@ -103,20 +103,23 @@ static PILL_CACHE: OnceLock<Mutex<HashMap<PillKey, MemoryRenderBuffer>>> = OnceL
 fn load_overview_font() -> Option<&'static FontArc> {
     OVERVIEW_FONT
         .get_or_init(|| {
-            const CANDIDATES: &[&str] = &[
-                "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            ];
-            for path in CANDIDATES {
-                if let Ok(bytes) = std::fs::read(path) {
-                    if let Ok(font) = FontArc::try_from_vec(bytes) {
-                        return Some(font);
-                    }
-                }
-            }
-            None
+            crate::shell::assets::load_first_font(
+                &[
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/ubuntu/Ubuntu-B.ttf",
+                    "/usr/share/fonts/ubuntu-family/Ubuntu-B.ttf",
+                    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+                    "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+                    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                ],
+                &["Ubuntu:style=Bold", "sans-serif:style=Bold", "sans-serif"],
+            )
         })
         .as_ref()
 }

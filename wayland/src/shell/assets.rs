@@ -27,38 +27,80 @@ const SSD_ATLAS_BYTES: usize =
 static REGULAR_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
 static BOLD_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
 
-fn load_font(bold: bool) -> Option<&'static FontArc> {
+pub(crate) fn load_font(bold: bool) -> Option<&'static FontArc> {
     if bold {
         BOLD_FONT
             .get_or_init(|| {
-                load_first_font(&[
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf",
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-                ])
+                load_first_font(
+                    &[
+                        "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+                        "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf",
+                        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                        "/usr/share/fonts/ubuntu/Ubuntu-B.ttf",
+                        "/usr/share/fonts/ubuntu-family/Ubuntu-B.ttf",
+                        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+                        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+                        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+                        "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+                        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                    ],
+                    &["Ubuntu:style=Bold", "sans-serif:style=Bold", "sans-serif"],
+                )
             })
             .as_ref()
     } else {
         REGULAR_FONT
             .get_or_init(|| {
-                load_first_font(&[
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-                    "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                ])
+                load_first_font(
+                    &[
+                        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                        "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                        "/usr/share/fonts/ubuntu/Ubuntu-R.ttf",
+                        "/usr/share/fonts/ubuntu-family/Ubuntu-R.ttf",
+                        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+                        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+                        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+                        "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+                        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                    ],
+                    &["Ubuntu:style=Regular", "sans-serif"],
+                )
             })
             .as_ref()
     }
 }
 
-fn load_first_font(candidates: &[&str]) -> Option<FontArc> {
+pub(crate) fn load_first_font(candidates: &[&str], fc_patterns: &[&str]) -> Option<FontArc> {
     for path in candidates {
         if let Ok(bytes) = fs::read(path) {
             if let Ok(font) = FontArc::try_from_vec(bytes) {
                 return Some(font);
+            }
+        }
+    }
+    for pattern in fc_patterns {
+        let Ok(out) = Command::new("fc-match")
+            .args(["-f", "%{file}", pattern])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            break;
+        };
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(font) = FontArc::try_from_vec(bytes) {
+                        return Some(font);
+                    }
+                }
             }
         }
     }
@@ -114,15 +156,24 @@ impl AssetCache {
         loaded
     }
 
-    /// Load a Unity 7 theme/icon asset, preferring `/usr/share/themes/Yaru/unity` then `/usr/share/unity/icons`.
+    /// Load a Unity 7 theme/icon asset, preferring Yaru Unity assets then installed Unity icons.
     pub fn load_unity_asset(&mut self, filename: &str, w: u32, h: u32) -> Option<RgbaImage> {
-        let yaru = Path::new("/usr/share/themes/Yaru/unity").join(filename);
-        if yaru.is_file() {
-            return self.load_image(&yaru, w, h);
+        let mut dirs = vec![
+            PathBuf::from("/usr/share/themes/Yaru/unity"),
+            PathBuf::from("/usr/share/unity/icons"),
+            PathBuf::from("/usr/local/share/themes/Yaru/unity"),
+            PathBuf::from("/usr/local/share/unity/icons"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local/share");
+            dirs.push(local.join("themes/Yaru/unity"));
+            dirs.push(local.join("unity/icons"));
         }
-        let unity = Path::new("/usr/share/unity/icons").join(filename);
-        if unity.is_file() {
-            return self.load_image(&unity, w, h);
+        for dir in dirs {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return self.load_image(&candidate, w, h);
+            }
         }
         None
     }
@@ -133,7 +184,10 @@ impl AssetCache {
         if let Some(cached) = &self.ssd_atlas {
             return cached.clone();
         }
-        let atlas = render_ssd_button_atlas_from_dir(Path::new("/usr/share/themes/Yaru/unity"));
+        let atlas = render_ssd_button_atlas_from_dir(Path::new("/usr/share/themes/Yaru/unity"))
+            .or_else(|| {
+                render_ssd_button_atlas_from_dir(Path::new("/usr/local/share/themes/Yaru/unity"))
+            });
         self.ssd_atlas = Some(atlas.clone());
         atlas
     }

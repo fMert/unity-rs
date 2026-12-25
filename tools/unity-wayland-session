@@ -10,8 +10,18 @@ export GTK_CSD=0
 export ELECTRON_OZONE_PLATFORM_HINT=auto
 
 setup_gtk_config_dir() {
-    gtk_xdg_dir="/usr/share/unity-wayland/xdg-config"
-    if [ ! -f "$gtk_xdg_dir/gtk-3.0/settings.ini" ]; then
+    gtk_xdg_dir=""
+    for candidate in \
+        "/usr/share/unity-wayland/xdg-config" \
+        "/usr/local/share/unity-wayland/xdg-config" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/unity-wayland/xdg-config"
+    do
+        if [ -f "$candidate/gtk-3.0/settings.ini" ]; then
+            gtk_xdg_dir="$candidate"
+            break
+        fi
+    done
+    if [ -z "$gtk_xdg_dir" ]; then
         if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
             gtk_xdg_dir="$XDG_RUNTIME_DIR/unity-wayland-xdg-config"
         else
