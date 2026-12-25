@@ -95,6 +95,9 @@ pub enum IpcCommand {
     Lower(u64),
     MoveResize { id: u64, x: i32, y: i32, w: i32, h: i32 },
     ShowDesktop(Option<bool>),
+    GetWorkspace,
+    SetWorkspace { col: u8, row: u8 },
+    MoveToWorkspace { id: u64, col: u8, row: u8 },
 }
 
 pub fn json_escape(input: &str) -> String {
@@ -188,6 +191,16 @@ pub fn parse_command(line: &str) -> Option<IpcCommand> {
             h: find_json_i64(line, "h")? as i32,
         }),
         "show_desktop" => Some(IpcCommand::ShowDesktop(find_json_bool(line, "enabled"))),
+        "get_workspace" => Some(IpcCommand::GetWorkspace),
+        "set_workspace" => Some(IpcCommand::SetWorkspace {
+            col: find_json_i64(line, "col")? as u8,
+            row: find_json_i64(line, "row")? as u8,
+        }),
+        "move_to_workspace" => Some(IpcCommand::MoveToWorkspace {
+            id: find_json_i64(line, "id")? as u64,
+            col: find_json_i64(line, "col")? as u8,
+            row: find_json_i64(line, "row")? as u8,
+        }),
         _ => None,
     }
 }
@@ -206,13 +219,15 @@ pub fn format_window_json(
     let fullscreen = window_ext::window_is_fullscreen(window);
     let minimized = window_ext::window_is_minimized(window);
     let decorated = window_ext::window_is_decorated(window);
+    let (ws_col, ws_row) = window_ext::window_workspace(window);
     let saved = window_ext::window_saved_geometry(window).unwrap_or_else(|| Rectangle::new(loc, size));
     format!(
         "{{\"id\":{id},\"kind\":\"{kind}\",\"app_id\":{app_id},\"title\":{title},\
         \"x\":{},\"y\":{},\"w\":{},\"h\":{},\
         \"saved_x\":{},\"saved_y\":{},\"saved_w\":{},\"saved_h\":{},\
         \"active\":{active},\"maximized\":{maximized},\"fullscreen\":{fullscreen},\
-        \"minimized\":{minimized},\"decorated\":{decorated}}}",
+        \"minimized\":{minimized},\"decorated\":{decorated},\
+        \"workspace_col\":{ws_col},\"workspace_row\":{ws_row}}}",
         loc.x, loc.y, size.w, size.h, saved.loc.x, saved.loc.y, saved.size.w, saved.size.h
     )
 }
@@ -229,8 +244,8 @@ impl Unity {
         } else {
             let wa = self.work_area();
             format!(
-                "{{\"event\":\"{event}\",\"workarea\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"show_desktop\":{}}}\n",
-                wa.loc.x, wa.loc.y, wa.size.w, wa.size.h, self.show_desktop
+                "{{\"event\":\"{event}\",\"workarea\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"show_desktop\":{},\"col\":{},\"row\":{}}}\n",
+                wa.loc.x, wa.loc.y, wa.size.w, wa.size.h, self.show_desktop, self.workspace.0, self.workspace.1
             )
         };
         let Some(ipc) = self.ipc.as_mut() else {
@@ -322,6 +337,9 @@ impl Unity {
                 }
                 for w in &self.minimized_windows {
                     items.push(format_window_json(w, Point::default(), w.geometry().size));
+                }
+                for (w, loc) in &self.hidden_workspace_windows {
+                    items.push(format_window_json(w, *loc, w.geometry().size));
                 }
                 format!("{{\"ok\":true,\"windows\":[{}]}}\n", items.join(","))
             }
@@ -461,6 +479,30 @@ impl Unity {
                 }
                 format!("{{\"ok\":true,\"show_desktop\":{}}}\n", self.show_desktop)
             }
+            IpcCommand::GetWorkspace => {
+                format!(
+                    "{{\"ok\":true,\"col\":{},\"row\":{},\"cols\":{},\"rows\":{}}}\n",
+                    self.workspace.0,
+                    self.workspace.1,
+                    crate::state::WORKSPACE_COLS,
+                    crate::state::WORKSPACE_ROWS
+                )
+            }
+            IpcCommand::SetWorkspace { col, row } => {
+                self.switch_workspace(col, row);
+                format!(
+                    "{{\"ok\":true,\"col\":{},\"row\":{}}}\n",
+                    self.workspace.0, self.workspace.1
+                )
+            }
+            IpcCommand::MoveToWorkspace { id, col, row } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.move_window_to_workspace(&win, col, row, false);
+                    "{\"ok\":true}\n".to_string()
+                } else {
+                    "{\"ok\":false,\"error\":\"not_found\"}\n".to_string()
+                }
+            }
         }
     }
 }
@@ -502,6 +544,14 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"op":"show_desktop","enabled":true}"#),
             Some(IpcCommand::ShowDesktop(Some(true)))
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"set_workspace","col":1,"row":0}"#),
+            Some(IpcCommand::SetWorkspace { col: 1, row: 0 })
+        );
+        assert_eq!(
+            parse_command(r#"{"op":"move_to_workspace","id":9,"col":1,"row":1}"#),
+            Some(IpcCommand::MoveToWorkspace { id: 9, col: 1, row: 1 })
         );
         assert_eq!(parse_command(r#"{"op":"unknown"}"#), None);
     }

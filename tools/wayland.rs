@@ -263,10 +263,12 @@ pub fn preview(mode: Mode) -> Result {
 import os, socket
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(os.environ[\"UNITY_WAYLAND_IPC\"])
-s.sendall(b\"{\\\"op\\\":\\\"ping\\\"}\\n{\\\"op\\\":\\\"get_workarea\\\"}\\n{\\\"op\\\":\\\"list_windows\\\"}\\n\")
+s.sendall(b\"{\\\"op\\\":\\\"ping\\\"}\\n{\\\"op\\\":\\\"get_workarea\\\"}\\n{\\\"op\\\":\\\"get_workspace\\\"}\\n{\\\"op\\\":\\\"set_workspace\\\",\\\"col\\\":1,\\\"row\\\":0}\\n{\\\"op\\\":\\\"set_workspace\\\",\\\"col\\\":0,\\\"row\\\":0}\\n{\\\"op\\\":\\\"list_windows\\\"}\\n\")
 data = s.recv(4096).decode()
 assert \"\\\"pong\\\":true\" in data, data
 assert \"\\\"workarea\\\"\" in data, data
+assert \"\\\"cols\\\":2\" in data, data
+assert \"\\\"col\\\":1,\\\"row\\\":0\" in data, data
 assert \"\\\"windows\\\"\" in data, data
 s.close()
 "

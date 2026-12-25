@@ -35,15 +35,97 @@ namespace
 {
 const char* UNSEEN_QUARK = "unity-unseen";
 
+inline GQuark UnseenQuark()
+{
+  static const GQuark quark = g_quark_from_static_string(UNSEEN_QUARK);
+  return quark;
+}
+
 namespace pool
 {
 // We keep a cache on views here, it would be nice to clean these on BAMF reload
 std::unordered_map<BamfView*, ApplicationPtr> apps_;
 std::unordered_map<BamfView*, ApplicationWindowPtr> wins_;
+std::unordered_map<::Window, ApplicationWindowPtr> wins_by_xid_;
+std::unordered_map<BamfView*, ::Window> view_xids_;
+
+void IndexWindow(BamfView* view, ApplicationWindowPtr const& win, ::Window xid)
+{
+  if (!view || !win || xid == 0)
+    return;
+
+  auto xid_it = view_xids_.find(view);
+  if (xid_it != view_xids_.end())
+  {
+    if (xid_it->second == xid)
+    {
+      wins_by_xid_[xid] = win;
+      return;
+    }
+
+    auto old_it = wins_by_xid_.find(xid_it->second);
+    if (old_it != wins_by_xid_.end() && old_it->second == win)
+      wins_by_xid_.erase(old_it);
+
+    xid_it->second = xid;
+  }
+  else
+  {
+    view_xids_.emplace(view, xid);
+  }
+
+  wins_by_xid_[xid] = win;
+}
+
+void EraseWindow(BamfView* view)
+{
+  auto it = wins_.find(view);
+  if (it == wins_.end())
+    return;
+
+  // Keep the window alive until all pool indices are updated.
+  ApplicationWindowPtr win = std::move(it->second);
+  wins_.erase(it);
+
+  auto xid_it = view_xids_.find(view);
+  if (xid_it != view_xids_.end())
+  {
+    auto by_xid_it = wins_by_xid_.find(xid_it->second);
+    if (by_xid_it != wins_by_xid_.end() && by_xid_it->second == win)
+      wins_by_xid_.erase(by_xid_it);
+
+    view_xids_.erase(xid_it);
+  }
+}
+
+ApplicationWindowPtr FindWindowByXid(::Window xid)
+{
+  auto xid_it = wins_by_xid_.find(xid);
+  if (xid_it != wins_by_xid_.end())
+  {
+    if (xid_it->second && xid_it->second->window_id() == xid)
+      return xid_it->second;
+
+    wins_by_xid_.erase(xid_it);
+  }
+
+  // Fallback scan in case a cached window's XID was unavailable or changed
+  // after initial insertion into wins_.
+  for (auto const& win_pair : wins_)
+  {
+    if (win_pair.second->window_id() == xid)
+    {
+      IndexWindow(win_pair.first, win_pair.second, xid);
+      return win_pair.second;
+    }
+  }
+
+  return nullptr;
+}
 
 ApplicationPtr EnsureApplication(ApplicationManager const& manager, BamfView* view)
 {
-  if (!BAMF_IS_APPLICATION(view))
+  if (!view)
     return nullptr;
 
   auto it = apps_.find(view);
@@ -51,15 +133,18 @@ ApplicationPtr EnsureApplication(ApplicationManager const& manager, BamfView* vi
   if (it != apps_.end())
     return it->second;
 
+  if (!BAMF_IS_APPLICATION(view))
+    return nullptr;
+
   glib::Object<BamfApplication> bamfapp(reinterpret_cast<BamfApplication*>(view), glib::AddRef());
-  auto const& app = std::make_shared<Application>(manager, bamfapp);
-  apps_.insert({view, app});
+  ApplicationPtr app = std::make_shared<Application>(manager, bamfapp);
+  apps_.emplace(view, app);
   return app;
 }
 
 ApplicationWindowPtr EnsureWindow(ApplicationManager const& manager, BamfView* view)
 {
-  if (!BAMF_IS_WINDOW(view))
+  if (!view)
     return nullptr;
 
   auto it = wins_.find(view);
@@ -67,9 +152,13 @@ ApplicationWindowPtr EnsureWindow(ApplicationManager const& manager, BamfView* v
   if (it != wins_.end())
     return it->second;
 
+  if (!BAMF_IS_WINDOW(view))
+    return nullptr;
+
   glib::Object<BamfWindow> bamfwin(reinterpret_cast<BamfWindow*>(view), glib::AddRef());
-  auto const& win = std::make_shared<AppWindow>(manager, bamfwin);
-  wins_.insert({view, win});
+  ApplicationWindowPtr win = std::make_shared<AppWindow>(manager, bamfwin);
+  wins_.emplace(view, win);
+  IndexWindow(view, win, win->window_id());
   return win;
 }
 
@@ -153,7 +242,7 @@ WindowBase::WindowBase(ApplicationManager const& manager,
   signals_.Add<void, BamfView*>(bamf_view_, "closed",
   [this] (BamfView* view) {
     this->closed.emit();
-    pool::wins_.erase(view);
+    pool::EraseWindow(view);
   });
 }
 
@@ -406,12 +495,12 @@ AppType Application::type() const
   // Can't determine the type of a non-running app.
   if (running())
   {
-    auto type = glib::gchar_to_string(bamf_application_get_application_type(bamf_app_));
+    const char* type = bamf_application_get_application_type(bamf_app_);
 
-    if (type == "system")
+    if (g_strcmp0(type, "system") == 0)
       return AppType::NORMAL;
 
-    if (type == "webapp")
+    if (g_strcmp0(type, "webapp") == 0)
       return AppType::WEBAPP;
   }
 
@@ -480,9 +569,10 @@ std::vector<std::string> Application::GetSupportedMimeTypes() const
 
   if (mimes)
   {
+    result.reserve(g_strv_length(mimes.get()));
     for (int i = 0; mimes[i]; i++)
     {
-      result.push_back(mimes[i]);
+      result.emplace_back(mimes[i]);
     }
   }
   return result;
@@ -511,7 +601,9 @@ void Manager::FocusWindowGroup(WindowList const& wins, bool show_only_visible, i
     else
       non_visible_windows.push_back(window_id);
 
-    if (wm.IsWindowOnCurrentDesktop(window_id) &&
+    if (!show_only_visible &&
+        !any_visible &&
+        wm.IsWindowOnCurrentDesktop(window_id) &&
         wm.IsWindowVisible(window_id))
     {
       any_visible = true;
@@ -571,7 +663,7 @@ bool Application::CreateLocalDesktopFile() const
 bool Application::GetSeen() const
 {
   return g_object_get_qdata(glib::object_cast<GObject>(bamf_app_),
-                            g_quark_from_string(UNSEEN_QUARK));
+                            UnseenQuark());
 }
 
 bool Application::SetSeen(bool param)
@@ -582,7 +674,7 @@ bool Application::SetSeen(bool param)
 
   void* data = param ? reinterpret_cast<void*>(1) : nullptr;
   g_object_set_qdata(glib::object_cast<GObject>(bamf_app_),
-                     g_quark_from_string(UNSEEN_QUARK),
+                     UnseenQuark(),
                      data);
   return true; // value updated
 }
@@ -702,11 +794,8 @@ ApplicationWindowPtr Manager::GetWindowForId(Window xid) const
   if (xid == 0)
     return nullptr;
 
-  for (auto const& win_pair : pool::wins_)
-  {
-    if (win_pair.second->window_id() == xid)
-      return win_pair.second;
-  }
+  if (ApplicationWindowPtr win = pool::FindWindowByXid(xid))
+    return win;
 
   if (BamfWindow* win = bamf_matcher_get_window_for_xid(matcher_, xid))
     return pool::EnsureWindow(*this, reinterpret_cast<BamfView*>(win));
@@ -753,7 +842,8 @@ ApplicationWindowPtr Manager::GetWindowForProperty(std::string const& name, std:
 ApplicationList Manager::GetRunningApplications() const
 {
   ApplicationList result;
-  std::shared_ptr<GList> apps(bamf_matcher_get_applications(matcher_), g_list_free);
+  std::unique_ptr<GList, void(*)(GList*)> apps(bamf_matcher_get_applications(matcher_), g_list_free);
+  result.reserve(g_list_length(apps.get()));
 
   for (GList *l = apps.get(); l; l = l->next)
   {
@@ -771,7 +861,8 @@ ApplicationList Manager::GetRunningApplications() const
 WindowList Manager::GetWindowsForMonitor(int monitor) const
 {
   WindowList wins;
-  std::shared_ptr<GList> windows(bamf_matcher_get_window_stack_for_monitor(matcher_, monitor), g_list_free);
+  std::unique_ptr<GList, void(*)(GList*)> windows(bamf_matcher_get_window_stack_for_monitor(matcher_, monitor), g_list_free);
+  wins.reserve(g_list_length(windows.get()));
 
   for (GList *l = windows.get(); l; l = l->next)
   {

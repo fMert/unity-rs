@@ -3,16 +3,21 @@
 //! fractional scale, viewporter, activation, cursor shape, and XWayland bridge).
 
 mod compositor;
+mod protocols;
 mod xdg_shell;
 mod xwayland;
 
 use crate::{window_ext, Unity};
 use smithay::{
     delegate_cursor_shape, delegate_data_device, delegate_fractional_scale, delegate_layer_shell,
-    delegate_output, delegate_primary_selection, delegate_seat, delegate_viewporter,
-    delegate_xdg_activation, delegate_xdg_decoration,
+    delegate_output, delegate_pointer_constraints, delegate_primary_selection,
+    delegate_relative_pointer, delegate_seat, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
-    input::{pointer::CursorImageStatus, Seat, SeatHandler, SeatState},
+    input::{
+        pointer::{CursorImageStatus, PointerHandle},
+        Seat, SeatHandler, SeatState,
+    },
     reexports::{
         wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
         wayland_server::{
@@ -20,11 +25,12 @@ use smithay::{
             Resource,
         },
     },
-    utils::SERIAL_COUNTER,
+    utils::{Logical, Point, SERIAL_COUNTER},
     wayland::{
         compositor::with_states,
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         output::OutputHandler,
+        pointer_constraints::{with_pointer_constraint, PointerConstraintsHandler},
         selection::{
             data_device::{
                 set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
@@ -136,26 +142,30 @@ delegate_primary_selection!(Unity);
 
 impl XdgDecorationHandler for Unity {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        // Default to client-side until Unity's compositor-side SSD renderer is active,
-        // avoiding stripped/missing titlebars on native Wayland apps.
+        let mode = if self.ssd_enabled {
+            DecorationMode::ServerSide
+        } else {
+            DecorationMode::ClientSide
+        };
+        let win = self.find_window_by_surface(toplevel.wl_surface());
+        if let Some(win) = win {
+            window_ext::window_set_prefers_ssd(&win, mode == DecorationMode::ServerSide);
+        }
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(DecorationMode::ClientSide);
+            state.decoration_mode = Some(mode);
         });
         toplevel.send_pending_configure();
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
-        let chosen = match mode {
-            DecorationMode::ClientSide => DecorationMode::ClientSide,
-            _ => DecorationMode::ClientSide,
+        let chosen = if self.ssd_enabled {
+            mode
+        } else {
+            DecorationMode::ClientSide
         };
-        if let Some(win) = self
-            .space
-            .elements()
-            .find(|w| window_ext::window_matches_surface(w, toplevel.wl_surface()))
-            .cloned()
-        {
-            window_ext::window_set_prefers_ssd(&win, mode == DecorationMode::ServerSide);
+        let win = self.find_window_by_surface(toplevel.wl_surface());
+        if let Some(win) = win {
+            window_ext::window_set_prefers_ssd(&win, chosen == DecorationMode::ServerSide);
         }
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(chosen);
@@ -164,8 +174,17 @@ impl XdgDecorationHandler for Unity {
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        let mode = if self.ssd_enabled {
+            DecorationMode::ServerSide
+        } else {
+            DecorationMode::ClientSide
+        };
+        let win = self.find_window_by_surface(toplevel.wl_surface());
+        if let Some(win) = win {
+            window_ext::window_set_prefers_ssd(&win, mode == DecorationMode::ServerSide);
+        }
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(DecorationMode::ClientSide);
+            state.decoration_mode = Some(mode);
         });
         toplevel.send_pending_configure();
     }
@@ -277,3 +296,39 @@ delegate_xdg_activation!(Unity);
 
 impl TabletSeatHandler for Unity {}
 delegate_cursor_shape!(Unity);
+
+delegate_relative_pointer!(Unity);
+
+impl PointerConstraintsHandler for Unity {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer
+            .current_focus()
+            .as_ref()
+            .is_some_and(|f| f == surface)
+        {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        if with_pointer_constraint(surface, pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active())
+        }) {
+            if let Some(win) = self.find_window_by_surface(surface) {
+                if let Some(loc) = self.space.element_location(&win) {
+                    self.pointer_location = loc.to_f64() + location;
+                }
+            }
+        }
+    }
+}
+delegate_pointer_constraints!(Unity);

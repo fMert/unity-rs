@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Adapted from Smithay Smallvil (LICENSE.smithay) with Unity Wayland & XWayland fixes.
 
-use crate::Unity;
+use crate::{window_ext::TileZone, Unity};
 use smithay::{
     desktop::Window,
     input::pointer::{
@@ -61,6 +61,20 @@ impl PointerGrab<Unity> for MoveSurfaceGrab {
         handle.button(data, event);
 
         if !handle.current_pressed().contains(&self.start_data.button) {
+            // Unity 7 Compiz Grid edge-snapping on drag release:
+            // top edge -> maximize; left/right edge -> half-screen tile.
+            let wa = data.work_area();
+            let loc = handle.current_location();
+            let edge_thresh = 8.0;
+            if data.ssd_enabled {
+                if loc.y <= wa.loc.y as f64 + edge_thresh {
+                    data.maximize_window(&self.window);
+                } else if loc.x <= wa.loc.x as f64 + edge_thresh {
+                    data.tile_window(&self.window, TileZone::Left);
+                } else if loc.x >= (wa.loc.x + wa.size.w) as f64 - edge_thresh {
+                    data.tile_window(&self.window, TileZone::Right);
+                }
+            }
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

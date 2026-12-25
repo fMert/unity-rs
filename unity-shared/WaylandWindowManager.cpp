@@ -246,6 +246,17 @@ bool WaylandWindowManager::IsConnected() const
   return !SendRequest("{\"op\":\"ping\"}").empty();
 }
 
+void WaylandWindowManager::SetWorkArea(nux::Geometry const& rect)
+{
+  workarea_geo_ = rect;
+  std::ostringstream os;
+  os << "{\"op\":\"set_workarea\",\"x\":" << rect.x
+     << ",\"y\":" << rect.y
+     << ",\"w\":" << rect.width
+     << ",\"h\":" << rect.height << "}";
+  SendRequest(os.str());
+}
+
 void WaylandWindowManager::StartEventSubscription()
 {
   event_fd_ = ConnectSocket();
@@ -370,6 +381,12 @@ bool WaylandWindowManager::ApplyWindowUpdate(std::string const& obj,
   ExtractJsonBool(obj, "minimized", info.minimized);
   ExtractJsonBool(obj, "decorated", info.decorated);
 
+  int64_t ws_col = 0, ws_row = 0;
+  if (ExtractJsonInt(obj, "workspace_col", ws_col))
+    info.workspace_col = static_cast<int>(ws_col);
+  if (ExtractJsonInt(obj, "workspace_row", ws_row))
+    info.workspace_row = static_cast<int>(ws_row);
+
   if (info.active && (!existed || !prev.active))
     info.active_number = ++active_counter_;
 
@@ -385,6 +402,18 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
   std::string ev;
   if (!ExtractJsonString(line, "event", ev))
     return;
+
+  if (ev == "workspace_changed")
+  {
+    int64_t col = 0, row = 0;
+    if (ExtractJsonInt(line, "col", col) && ExtractJsonInt(line, "row", row))
+    {
+      current_viewport_ = nux::Point(static_cast<int>(col), static_cast<int>(row));
+      screen_viewport_switch_started.emit();
+      screen_viewport_switch_ended.emit();
+    }
+    return;
+  }
 
   if (ev == "workarea_changed" || ev == "show_desktop_changed")
   {
@@ -423,6 +452,14 @@ void WaylandWindowManager::HandleEventLine(std::string const& line)
   bool existed = false;
   if (!ApplyWindowUpdate(win_obj, info, existed, prev))
     return;
+
+  if (ev != "window_unmapped" && existed)
+  {
+    if (prev.title != info.title)
+      window_title_changed.emit(info.id, info.title);
+    if (prev.app_id != info.app_id)
+      window_app_id_changed.emit(info.id, info.app_id);
+  }
 
   if (ev == "window_mapped")
   {
@@ -506,6 +543,18 @@ bool WaylandWindowManager::Refresh()
       screen_geo_ = nux::Geometry(static_cast<int>(x), static_cast<int>(y),
                                   static_cast<int>(w), static_cast<int>(h));
     }
+  }
+
+  std::string ws_resp = SendRequest("{\"op\":\"get_workspace\"}");
+  if (!ws_resp.empty())
+  {
+    int64_t col = 0, row = 0, cols = 0, rows = 0;
+    if (ExtractJsonInt(ws_resp, "col", col) && ExtractJsonInt(ws_resp, "row", row))
+      current_viewport_ = nux::Point(static_cast<int>(col), static_cast<int>(row));
+    if (ExtractJsonInt(ws_resp, "cols", cols) && cols > 0)
+      viewport_h_size_ = static_cast<int>(cols);
+    if (ExtractJsonInt(ws_resp, "rows", rows) && rows > 0)
+      viewport_v_size_ = static_cast<int>(rows);
   }
 
   std::string resp = SendRequest("{\"op\":\"list_windows\"}");
@@ -609,7 +658,10 @@ bool WaylandWindowManager::IsWindowDecorated(Window window_id) const
 
 bool WaylandWindowManager::IsWindowOnCurrentDesktop(Window window_id) const
 {
-  return windows_.find(window_id) != windows_.end();
+  auto it = windows_.find(window_id);
+  return it != windows_.end() &&
+         it->second.workspace_col == current_viewport_.x &&
+         it->second.workspace_row == current_viewport_.y;
 }
 
 bool WaylandWindowManager::IsWindowObscured(Window) const
@@ -835,6 +887,56 @@ void WaylandWindowManager::CheckWindowIntersections(nux::Geometry const& region,
   }
 }
 
+int WaylandWindowManager::WorkspaceCount() const
+{
+  return viewport_h_size_ * viewport_v_size_;
+}
+
+nux::Point WaylandWindowManager::GetCurrentViewport() const
+{
+  return current_viewport_;
+}
+
+void WaylandWindowManager::SetCurrentViewport(nux::Point const& viewport)
+{
+  std::ostringstream os;
+  os << "{\"op\":\"set_workspace\",\"col\":" << viewport.x
+     << ",\"row\":" << viewport.y << "}";
+  std::string resp = SendRequest(os.str());
+  int64_t col = viewport.x, row = viewport.y;
+  if (!resp.empty() &&
+      ExtractJsonInt(resp, "col", col) &&
+      ExtractJsonInt(resp, "row", row))
+  {
+    current_viewport_ = nux::Point(static_cast<int>(col), static_cast<int>(row));
+  }
+  else
+  {
+    current_viewport_ = viewport;
+  }
+}
+
+void WaylandWindowManager::SetViewportSize(int horizontal, int vertical)
+{
+  if (horizontal > 0 && vertical > 0 &&
+      (horizontal != viewport_h_size_ || vertical != viewport_v_size_))
+  {
+    viewport_h_size_ = horizontal;
+    viewport_v_size_ = vertical;
+    viewport_layout_changed.emit(viewport_h_size_, viewport_v_size_);
+  }
+}
+
+int WaylandWindowManager::GetViewportHSize() const
+{
+  return viewport_h_size_;
+}
+
+int WaylandWindowManager::GetViewportVSize() const
+{
+  return viewport_v_size_;
+}
+
 bool WaylandWindowManager::SaveInputFocus()
 {
   saved_focus_window_ = active_window_;
@@ -855,12 +957,26 @@ std::string WaylandWindowManager::GetWindowName(Window window_id) const
   return it != windows_.end() ? it->second.title : "";
 }
 
+std::string WaylandWindowManager::GetWindowAppId(Window window_id) const
+{
+  auto it = windows_.find(window_id);
+  return it != windows_.end() ? it->second.app_id : "";
+}
+
+std::string WaylandWindowManager::GetWindowKind(Window window_id) const
+{
+  auto it = windows_.find(window_id);
+  return it != windows_.end() ? it->second.kind : "";
+}
+
 void WaylandWindowManager::AddProperties(debug::IntrospectionData& introspection)
 {
   introspection.add("backend", "wayland")
                .add("active_window", static_cast<uint64_t>(active_window_))
                .add("window_count", static_cast<uint64_t>(windows_.size()))
-               .add("in_show_desktop", in_show_desktop_);
+               .add("in_show_desktop", in_show_desktop_)
+               .add("workspace_col", current_viewport_.x)
+               .add("workspace_row", current_viewport_.y);
 }
 
 } // namespace unity

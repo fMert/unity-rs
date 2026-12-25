@@ -41,8 +41,12 @@ IMTextEntry::IMTextEntry()
 
     if (dpy && window)
     {
-      auto cursor = WindowManager::Default().GetCachedCursor(XC_xterm);
-      XDefineCursor(dpy, window->GetInputWindowId(), cursor);
+      Window xid = window->GetInputWindowId();
+      if (xid)
+      {
+        auto cursor = WindowManager::Default().GetCachedCursor(XC_xterm);
+        XDefineCursor(dpy, xid, cursor);
+      }
     }
   });
 
@@ -51,7 +55,11 @@ IMTextEntry::IMTextEntry()
     auto window = static_cast<nux::BaseWindow*>(GetTopLevelViewWindow());
 
     if (dpy && window)
-      XUndefineCursor(dpy, window->GetInputWindowId());
+    {
+      Window xid = window->GetInputWindowId();
+      if (xid)
+        XUndefineCursor(dpy, xid);
+    }
   });
 }
 

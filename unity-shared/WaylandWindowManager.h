@@ -39,6 +39,7 @@ public:
 
   bool IsConnected() const;
   bool Refresh();
+  void SetWorkArea(nux::Geometry const& rect);
 
   Window GetActiveWindow() const override;
   std::vector<Window> GetWindowsInStackingOrder() const override;
@@ -118,17 +119,19 @@ public:
   void SetWindowIconGeometry(Window window, nux::Geometry const& geo) override;
   void CheckWindowIntersections(nux::Geometry const& region, bool& active, bool& any) override;
 
-  int WorkspaceCount() const override { return 1; }
-  nux::Point GetCurrentViewport() const override { return nux::Point(0, 0); }
-  void SetCurrentViewport(nux::Point const&) override {}
-  void SetViewportSize(int, int) override {}
-  int GetViewportHSize() const override { return 1; }
-  int GetViewportVSize() const override { return 1; }
+  int WorkspaceCount() const override;
+  nux::Point GetCurrentViewport() const override;
+  void SetCurrentViewport(nux::Point const& viewport) override;
+  void SetViewportSize(int horizontal, int vertical) override;
+  int GetViewportHSize() const override;
+  int GetViewportVSize() const override;
 
   bool SaveInputFocus() override;
   bool RestoreInputFocus() override;
 
   std::string GetWindowName(Window window_id) const override;
+  std::string GetWindowAppId(Window window_id) const;
+  std::string GetWindowKind(Window window_id) const;
   bool IsOnscreenKeyboard(Window window_id) const override { return false; }
 
   std::string GetStringProperty(Window, Atom) const override { return ""; }
@@ -136,6 +139,9 @@ public:
   std::vector<long> GetCardinalProperty(Window, Atom) const override { return {}; }
 
   Cursor GetCachedCursor(unsigned int) const override { return 0; }
+
+  sigc::signal<void, Window, std::string const&> window_title_changed;
+  sigc::signal<void, Window, std::string const&> window_app_id_changed;
 
 protected:
   void AddProperties(debug::IntrospectionData& introspection) override;
@@ -154,6 +160,8 @@ private:
     bool fullscreen = false;
     bool minimized = false;
     bool decorated = false;
+    int workspace_col = 0;
+    int workspace_row = 0;
     uint64_t active_number = 0;
   };
 
@@ -179,6 +187,9 @@ private:
   bool in_show_desktop_ = false;
   nux::Geometry screen_geo_{0, 0, 1280, 800};
   nux::Geometry workarea_geo_{0, 0, 1280, 800};
+  nux::Point current_viewport_{0, 0};
+  int viewport_h_size_ = 2;
+  int viewport_v_size_ = 2;
 };
 
 } // namespace unity

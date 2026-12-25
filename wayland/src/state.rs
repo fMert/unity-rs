@@ -6,6 +6,7 @@ use crate::{
     window_ext::{self, TileZone},
 };
 use smithay::{
+    backend::allocator::dmabuf::Dmabuf,
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         keyboard::XkbConfig,
@@ -23,27 +24,50 @@ use smithay::{
     },
     utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
+        alpha_modifier::AlphaModifierState,
         compositor::{CompositorClientState, CompositorState},
+        content_type::ContentTypeState,
         cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufState, ImportNotifier},
+        foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState},
         fractional_scale::FractionalScaleManagerState,
+        idle_inhibit::IdleInhibitManagerState,
+        idle_notify::IdleNotifierState,
+        keyboard_shortcuts_inhibit::{
+            KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+        },
         output::OutputManagerState,
+        pointer_constraints::PointerConstraintsState,
+        pointer_gestures::PointerGesturesState,
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
         selection::{
             data_device::DataDeviceState,
             primary_selection::PrimarySelectionState,
+            wlr_data_control::DataControlState,
         },
+        session_lock::{LockSurface, SessionLockManagerState},
         shell::{
             wlr_layer::{Layer, WlrLayerShellState},
             xdg::{decoration::XdgDecorationState, XdgShellState},
         },
         shm::ShmState,
+        single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
+        text_input::TextInputManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xdg_foreign::XdgForeignState,
+        xdg_toplevel_icon::XdgToplevelIconManager,
+        xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
     },
     xwayland::{X11Surface, X11Wm},
 };
-use std::{env, ffi::OsString, sync::Arc};
+use std::{collections::HashMap, env, ffi::OsString, sync::Arc, time::Instant};
+
+pub const WORKSPACE_COLS: u8 = 2;
+pub const WORKSPACE_ROWS: u8 = 2;
 
 pub struct Unity {
     pub dirty: bool,
@@ -65,14 +89,40 @@ pub struct Unity {
     pub seat_state: SeatState<Unity>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
+    pub data_control_state: DataControlState,
     pub viewporter_state: ViewporterState,
     pub fractional_scale_state: FractionalScaleManagerState,
     pub xdg_activation_state: XdgActivationState,
     pub cursor_shape_state: CursorShapeManagerState,
+    pub relative_pointer_state: RelativePointerManagerState,
+    pub pointer_constraints_state: PointerConstraintsState,
+    pub pointer_gestures_state: PointerGesturesState,
+    pub dmabuf_state: DmabufState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub alpha_modifier_state: AlphaModifierState,
+    pub content_type_state: ContentTypeState,
+    pub presentation_state: PresentationState,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
+    pub idle_notifier_state: IdleNotifierState<Self>,
+    pub idle_inhibit_state: IdleInhibitManagerState,
+    pub session_lock_state: SessionLockManagerState,
+    pub text_input_state: TextInputManagerState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
+    pub xdg_foreign_state: XdgForeignState,
+    pub xdg_toplevel_icon_state: XdgToplevelIconManager,
     pub xwayland_shell_state: XWaylandShellState,
     pub popups: PopupManager,
 
     pub seat: Seat<Self>,
+
+    // Runtime modern desktop state
+    pub pending_dmabufs: Vec<(Dmabuf, ImportNotifier)>,
+    pub foreign_toplevels: HashMap<u64, ForeignToplevelHandle>,
+    pub idle_inhibitors: Vec<WlSurface>,
+    pub session_locked: bool,
+    pub lock_surfaces: Vec<LockSurface>,
+    pub shortcut_inhibitors: Vec<KeyboardShortcutsInhibitor>,
 
     // Rootless XWayland WM (active in --session mode)
     pub xwm: Option<X11Wm>,
@@ -86,10 +136,14 @@ pub struct Unity {
     // Unity 7 WM state
     pub work_area_override: Option<Rectangle<i32, Logical>>,
     pub minimized_windows: Vec<Window>,
+    pub workspace: (u8, u8),
+    pub hidden_workspace_windows: Vec<(Window, Point<i32, Logical>)>,
     pub show_desktop: bool,
     pub show_desktop_windows: Vec<Window>,
     pub ipc: Option<IpcServer>,
     pub handle_shortcuts: bool,
+    pub ssd_enabled: bool,
+    pub last_titlebar_click: Option<(u64, Instant)>,
 }
 
 impl Unity {
@@ -112,10 +166,29 @@ impl Unity {
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
+        let data_control_state =
+            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&dh);
+        let dmabuf_state = DmabufState::new();
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
+        let alpha_modifier_state = AlphaModifierState::new::<Self>(&dh);
+        let content_type_state = ContentTypeState::new::<Self>(&dh);
+        let presentation_state = PresentationState::new::<Self>(&dh, 1); // CLOCK_MONOTONIC
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
+        let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
+        let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let text_input_state = TextInputManagerState::new::<Self>(&dh);
+        let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
+        let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&dh);
+        let xdg_foreign_state = XdgForeignState::new::<Self>(&dh);
+        let xdg_toplevel_icon_state = XdgToplevelIconManager::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let popups = PopupManager::default();
 
@@ -146,13 +219,38 @@ impl Unity {
             seat_state,
             data_device_state,
             primary_selection_state,
+            data_control_state,
             viewporter_state,
             fractional_scale_state,
             xdg_activation_state,
             cursor_shape_state,
+            relative_pointer_state,
+            pointer_constraints_state,
+            pointer_gestures_state,
+            dmabuf_state,
+            single_pixel_buffer_state,
+            alpha_modifier_state,
+            content_type_state,
+            presentation_state,
+            foreign_toplevel_list_state,
+            idle_notifier_state,
+            idle_inhibit_state,
+            session_lock_state,
+            text_input_state,
+            keyboard_shortcuts_inhibit_state,
+            xwayland_keyboard_grab_state,
+            xdg_foreign_state,
+            xdg_toplevel_icon_state,
             xwayland_shell_state,
             popups,
             seat,
+
+            pending_dmabufs: Vec::new(),
+            foreign_toplevels: HashMap::new(),
+            idle_inhibitors: Vec::new(),
+            session_locked: false,
+            lock_surfaces: Vec::new(),
+            shortcut_inhibitors: Vec::new(),
 
             xwm: None,
             xwayland_display: None,
@@ -163,10 +261,14 @@ impl Unity {
 
             work_area_override: None,
             minimized_windows: Vec::new(),
+            workspace: (0, 0),
+            hidden_workspace_windows: Vec::new(),
             show_desktop: false,
             show_desktop_windows: Vec::new(),
             ipc,
             handle_shortcuts,
+            ssd_enabled: handle_shortcuts,
+            last_titlebar_click: None,
         })
     }
 
@@ -272,6 +374,41 @@ impl Unity {
             .cloned()
     }
 
+    pub fn track_foreign_toplevel(&mut self, window: &Window) {
+        if window_ext::window_is_override_redirect(window) {
+            return;
+        }
+        let id = window_ext::window_id(window);
+        let title = window_ext::window_title(window);
+        let app_id = window_ext::window_app_id(window);
+        if let Some(handle) = self.foreign_toplevels.get(&id) {
+            handle.send_title(&title);
+            handle.send_app_id(&app_id);
+            handle.send_done();
+        } else {
+            let handle = self
+                .foreign_toplevel_list_state
+                .new_toplevel::<Self>(title, app_id);
+            self.foreign_toplevels.insert(id, handle);
+        }
+    }
+
+    pub fn untrack_foreign_toplevel(&mut self, window: &Window) {
+        let id = window_ext::window_id(window);
+        if let Some(handle) = self.foreign_toplevels.remove(&id) {
+            self.foreign_toplevel_list_state.remove_toplevel(&handle);
+        }
+    }
+
+    pub fn are_shortcuts_inhibited(&self) -> bool {
+        let Some(focus) = self.seat.get_keyboard().and_then(|kb| kb.current_focus()) else {
+            return false;
+        };
+        self.shortcut_inhibitors
+            .iter()
+            .any(|inh| inh.is_active() && inh.wl_surface() == &focus)
+    }
+
     pub fn focused_window(&self) -> Option<Window> {
         let focus = self.seat.get_keyboard()?.current_focus()?;
         self.space
@@ -286,7 +423,9 @@ impl Unity {
         let target_id = target.as_ref().map(window_ext::window_id);
         let mut raised_x11 = None;
         if let Some(ref win) = target {
-            if !window_ext::window_is_override_redirect(win) {
+            let is_shell = window_ext::window_app_id(win) == "unity-wayland-shell"
+                || window_ext::window_title(win) == "unity-wayland-shell";
+            if !window_ext::window_is_override_redirect(win) && !is_shell {
                 self.space.raise_element(win, true);
                 if let Some(x11) = win.x11_surface() {
                     raised_x11 = Some(x11.clone());
@@ -547,6 +686,66 @@ impl Unity {
             self.show_desktop = false;
         }
         self.emit_ipc_event("show_desktop_changed", None);
+        self.dirty = true;
+    }
+
+    pub fn switch_workspace(&mut self, col: u8, row: u8) {
+        let target = (
+            col.min(WORKSPACE_COLS - 1),
+            row.min(WORKSPACE_ROWS - 1),
+        );
+        if target == self.workspace {
+            return;
+        }
+        // Hide current workspace windows.
+        let current: Vec<(Window, Point<i32, Logical>)> = self
+            .space
+            .elements()
+            .filter(|w| !window_ext::window_is_override_redirect(w))
+            .map(|w| (w.clone(), self.space.element_location(w).unwrap_or_default()))
+            .collect();
+        for (win, loc) in current {
+            self.space.unmap_elem(&win);
+            self.hidden_workspace_windows.push((win, loc));
+        }
+
+        self.workspace = target;
+
+        // Restore windows belonging to the target workspace.
+        let mut remaining = Vec::new();
+        for (win, loc) in std::mem::take(&mut self.hidden_workspace_windows) {
+            if window_ext::window_workspace(&win) == target {
+                self.space.map_element(win, loc, false);
+            } else {
+                remaining.push((win, loc));
+            }
+        }
+        self.hidden_workspace_windows = remaining;
+
+        self.refocus_top_window();
+        self.emit_ipc_event("workspace_changed", None);
+        self.dirty = true;
+    }
+
+    pub fn move_window_to_workspace(&mut self, window: &Window, col: u8, row: u8, follow: bool) {
+        let target = (
+            col.min(WORKSPACE_COLS - 1),
+            row.min(WORKSPACE_ROWS - 1),
+        );
+        window_ext::window_set_workspace(window, target);
+        if target != self.workspace {
+            let loc = self.space.element_location(window).unwrap_or_default();
+            self.space.unmap_elem(window);
+            self.hidden_workspace_windows.push((window.clone(), loc));
+            if follow {
+                self.switch_workspace(target.0, target.1);
+                let serial = SERIAL_COUNTER.next_serial();
+                self.focus_window(Some(window.clone()), serial);
+            } else {
+                self.refocus_top_window();
+            }
+        }
+        self.emit_ipc_event("window_updated", Some(window));
         self.dirty = true;
     }
 

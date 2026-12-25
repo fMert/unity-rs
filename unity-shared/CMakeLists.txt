@@ -141,13 +141,22 @@ if (ENABLE_X_SUPPORT)
   add_dependencies (unity-shared-bamf unity-shared)
 endif()
 
-# wayland IPC window manager backend
+# wayland IPC window & application manager backend
 set (UNITY_SHARED_WAYLAND_SOURCES
      WaylandWindowManager.cpp
+     WaylandApplicationManager.cpp
      )
 add_library (unity-shared-wayland STATIC ${UNITY_SHARED_WAYLAND_SOURCES})
 target_link_libraries (unity-shared-wayland ${LIBS})
 add_dependencies (unity-shared-wayland unity-shared)
+
+add_library (unity-shared-wayland-factory STATIC WaylandFactory.cpp)
+target_link_libraries (unity-shared-wayland-factory unity-shared-wayland ${LIBS})
+add_dependencies (unity-shared-wayland-factory unity-shared-wayland)
+
+add_executable (unity-wayland-bridge-test WaylandBridgeTest.cpp)
+add_dependencies (unity-wayland-bridge-test unity-shared unity-shared-wayland unity-shared-wayland-factory)
+target_link_libraries (unity-wayland-bridge-test unity-shared unity-shared-wayland unity-shared-wayland-factory ${LIBS})
 
 # standalone
 set (UNITY_SHARED_STANDALONE_SOURCES

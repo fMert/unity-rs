@@ -40,12 +40,14 @@ impl XdgShellHandler for Unity {
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
         let _ = window_ext::window_id(&window);
-        // Place at work area origin initially (preserves (0, 0) for rootful Xwayland & --test
-        // when no layer-shell exclusive zone is active).
+        window_ext::window_set_workspace(&window, self.workspace);
+        // Place at work area origin (right beside Unity Launcher and below Unity Panel
+        // when set_workarea is active; (0, 0) for rootful Xwayland & --test).
         let loc = self.work_area().loc;
         self.space.map_element(window.clone(), loc, false);
         let serial = SERIAL_COUNTER.next_serial();
         self.focus_window(Some(window.clone()), serial);
+        self.track_foreign_toplevel(&window);
         self.emit_ipc_event("window_mapped", Some(&window));
     }
 
@@ -54,6 +56,7 @@ impl XdgShellHandler for Unity {
         let win = self.find_window_by_surface(wl);
         if let Some(win) = win {
             self.space.unmap_elem(&win);
+            self.untrack_foreign_toplevel(&win);
             self.emit_ipc_event("window_unmapped", Some(&win));
             self.refocus_top_window();
             self.dirty = true;
@@ -237,13 +240,16 @@ impl XdgShellHandler for Unity {
     fn title_changed(&mut self, surface: ToplevelSurface) {
         let win = self.find_window_by_surface(surface.wl_surface());
         if let Some(win) = win {
+            self.track_foreign_toplevel(&win);
             self.emit_ipc_event("window_updated", Some(&win));
+            self.dirty = true;
         }
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         let win = self.find_window_by_surface(surface.wl_surface());
         if let Some(win) = win {
+            self.track_foreign_toplevel(&win);
             self.emit_ipc_event("window_updated", Some(&win));
         }
     }

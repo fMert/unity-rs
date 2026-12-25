@@ -83,29 +83,45 @@ impl XwmHandler for Unity {
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_mapped(true);
-        let work_area = self.work_area();
-        let mut geo = window.geometry();
-        if geo.size.w <= 0 || geo.size.h <= 0 {
-            geo.size = (
-                (work_area.size.w * 2 / 3).max(320),
-                (work_area.size.h * 2 / 3).max(240),
-            )
-                .into();
-        }
-        let requested = if geo.loc.x != 0 || geo.loc.y != 0 {
-            Some(geo.loc)
+        let is_shell = window.class() == "unity-wayland-shell"
+            || window.instance() == "unity-wayland-shell"
+            || window.title() == "unity-wayland-shell";
+        let (loc, rect) = if is_shell {
+            let out = self.output_geometry();
+            (out.loc, out)
         } else {
-            None
+            let mut work_area = self.work_area();
+            if self.ssd_enabled && window.is_decorated() {
+                work_area.loc.y += crate::decorations::TITLEBAR_HEIGHT;
+                work_area.size.h = (work_area.size.h - crate::decorations::TITLEBAR_HEIGHT).max(1);
+            }
+            let mut geo = window.geometry();
+            if geo.size.w <= 0 || geo.size.h <= 0 {
+                geo.size = (
+                    (work_area.size.w * 2 / 3).max(320),
+                    (work_area.size.h * 2 / 3).max(240),
+                )
+                    .into();
+            }
+            let requested = if geo.loc.x != 0 || geo.loc.y != 0 {
+                Some(geo.loc)
+            } else {
+                None
+            };
+            let loc = window_ext::clamp_initial_location(work_area, geo.size, requested);
+            (loc, Rectangle::new(loc, geo.size))
         };
-        let loc = window_ext::clamp_initial_location(work_area, geo.size, requested);
-        let rect = Rectangle::new(loc, geo.size);
         let _ = window.configure(rect);
 
         let win = Window::new_x11_window(window);
         let _ = window_ext::window_id(&win);
-        self.space.map_element(win.clone(), loc, true);
-        let serial = SERIAL_COUNTER.next_serial();
-        self.focus_window(Some(win.clone()), serial);
+        window_ext::window_set_workspace(&win, self.workspace);
+        self.space.map_element(win.clone(), loc, !is_shell);
+        if !is_shell {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.focus_window(Some(win.clone()), serial);
+            self.track_foreign_toplevel(&win);
+        }
         self.emit_ipc_event("window_mapped", Some(&win));
         self.dirty = true;
     }
@@ -128,6 +144,7 @@ impl XwmHandler for Unity {
             self.space.unmap_elem(&win);
             if !window.is_override_redirect() {
                 let _ = window.set_mapped(false);
+                self.untrack_foreign_toplevel(&win);
                 self.emit_ipc_event("window_unmapped", Some(&win));
                 self.refocus_top_window();
             }
@@ -144,6 +161,7 @@ impl XwmHandler for Unity {
         if let Some(win) = removed {
             self.space.unmap_elem(&win);
             if !window.is_override_redirect() {
+                self.untrack_foreign_toplevel(&win);
                 self.emit_ipc_event("window_unmapped", Some(&win));
                 self.refocus_top_window();
             }
@@ -205,7 +223,9 @@ impl XwmHandler for Unity {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, _property: WmWindowProperty) {
         let win = self.find_window_by_x11(&window);
         if let Some(win) = win {
+            self.track_foreign_toplevel(&win);
             self.emit_ipc_event("window_updated", Some(&win));
+            self.dirty = true;
         }
     }
 

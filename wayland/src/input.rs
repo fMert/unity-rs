@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Input handling (keyboard + Unity 7 compositor shortcuts in --session mode,
-//! absolute & relative pointer motion, click-to-focus, and scroll axes).
+//! Input handling: keyboard + Unity 7 compositor shortcuts (workspaces, tiling,
+//! maximize/restore, Alt+Tab, Alt+F4), SSD titlebar/button/edge interaction,
+//! absolute & relative pointer motion, click-to-focus, and scroll axes.
 
 use crate::{
-    state::Unity,
+    decorations::{self, DecoHit},
+    grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    state::{Unity, WORKSPACE_COLS, WORKSPACE_ROWS},
     window_ext::{self, TileZone},
 };
 use smithay::{
@@ -11,15 +14,19 @@ use smithay::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
-    desktop::layer_map_for_output,
+    desktop::{layer_map_for_output, Window},
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, Focus,
+            GrabStartData as PointerGrabStartData, MotionEvent, RelativeMotionEvent,
+        },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::SERIAL_COUNTER,
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::shell::wlr_layer::Layer,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
 enum CompositorAction {
@@ -29,6 +36,8 @@ enum CompositorAction {
     RestoreOrMinimize,
     Tile(TileZone),
     ToggleShowDesktop,
+    SwitchWorkspace(i8, i8),
+    MoveWindowWorkspace(i8, i8),
 }
 
 fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAction> {
@@ -49,6 +58,20 @@ fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAct
         }
     }
     if mods.ctrl && mods.alt && !mods.logo {
+        let dir = match sym {
+            keysyms::KEY_Left => Some((-1, 0)),
+            keysyms::KEY_Right => Some((1, 0)),
+            keysyms::KEY_Up => Some((0, -1)),
+            keysyms::KEY_Down => Some((0, 1)),
+            _ => None,
+        };
+        if let Some((dc, dr)) = dir {
+            return Some(if mods.shift {
+                CompositorAction::MoveWindowWorkspace(dc, dr)
+            } else {
+                CompositorAction::SwitchWorkspace(dc, dr)
+            });
+        }
         match sym {
             keysyms::KEY_KP_4 | keysyms::KEY_KP_Left => return Some(CompositorAction::Tile(TileZone::Left)),
             keysyms::KEY_KP_6 | keysyms::KEY_KP_Right => return Some(CompositorAction::Tile(TileZone::Right)),
@@ -100,17 +123,69 @@ impl Unity {
                 }
             }
             CompositorAction::ToggleShowDesktop => self.toggle_show_desktop(),
+            CompositorAction::SwitchWorkspace(dc, dr) => {
+                let nc = (self.workspace.0 as i8 + dc).clamp(0, WORKSPACE_COLS as i8 - 1) as u8;
+                let nr = (self.workspace.1 as i8 + dr).clamp(0, WORKSPACE_ROWS as i8 - 1) as u8;
+                self.switch_workspace(nc, nr);
+            }
+            CompositorAction::MoveWindowWorkspace(dc, dr) => {
+                let nc = (self.workspace.0 as i8 + dc).clamp(0, WORKSPACE_COLS as i8 - 1) as u8;
+                let nr = (self.workspace.1 as i8 + dr).clamp(0, WORKSPACE_ROWS as i8 - 1) as u8;
+                if let Some(win) = self.focused_window() {
+                    self.move_window_to_workspace(&win, nc, nr, true);
+                }
+            }
+        }
+    }
+
+    fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecoHit)> {
+        if !self.ssd_enabled {
+            return None;
+        }
+        for win in self.space.elements().rev() {
+            if !decorations::should_decorate(win, self.ssd_enabled) {
+                continue;
+            }
+            let Some(loc) = self.space.element_location(win) else {
+                continue;
+            };
+            let size = win.geometry().size;
+            if let Some(hit) = decorations::hit_test(loc, size, pos) {
+                return Some((win.clone(), hit));
+            }
+            // Stop searching windows behind an opaque client surface that contains `pos`.
+            if pos.x >= loc.x as f64
+                && pos.x < (loc.x + size.w) as f64
+                && pos.y >= loc.y as f64
+                && pos.y < (loc.y + size.h) as f64
+            {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn update_decoration_cursor(&mut self, pos: Point<f64, Logical>) {
+        if let Some((_, hit)) = self.decoration_under(pos) {
+            let icon = decorations::cursor_for_hit(hit);
+            if !matches!(self.cursor_status, CursorImageStatus::Named(cur) if cur == icon) {
+                self.cursor_status = CursorImageStatus::Named(icon);
+                self.cursor_dirty = true;
+            }
         }
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.dirty = true;
+        self.idle_notifier_state.notify_activity(&self.seat);
+        let locked = self.session_locked;
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let state = event.state();
-                let handle_shortcuts = self.handle_shortcuts;
+                let handle_shortcuts =
+                    self.handle_shortcuts && !locked && !self.are_shortcuts_inhibited();
 
                 let action = self.seat.get_keyboard().unwrap().input::<CompositorAction, _>(
                     self,
@@ -143,9 +218,18 @@ impl Unity {
                     .y
                     .clamp(output_geo.loc.y as f64, (output_geo.loc.y + output_geo.size.h - 1) as f64);
                 self.pointer_location = pos;
+                if !locked {
+                    self.update_decoration_cursor(pos);
+                }
 
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
+                let under = if locked {
+                    self.lock_surfaces
+                        .first()
+                        .map(|s| (s.wl_surface().clone(), Point::default()))
+                } else {
+                    self.surface_under(pos)
+                };
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.motion(
                     self,
@@ -177,10 +261,19 @@ impl Unity {
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 self.pointer_location = pos;
+                if !locked {
+                    self.update_decoration_cursor(pos);
+                }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
-                let under = self.surface_under(pos);
+                let under = if locked {
+                    self.lock_surfaces
+                        .first()
+                        .map(|s| (s.wl_surface().clone(), Point::default()))
+                } else {
+                    self.surface_under(pos)
+                };
 
                 pointer.motion(
                     self,
@@ -199,9 +292,80 @@ impl Unity {
                 let button = event.button_code();
                 let button_state = event.state();
 
-                if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                if ButtonState::Pressed == button_state && !pointer.is_grabbed() && !locked {
                     let pos = pointer.current_location();
-                    // Check interactive overlay/top layer-shell surfaces first.
+
+                    // Handle Unity 7 SSD titlebar / button / border clicks first.
+                    if let Some((window, hit)) = self.decoration_under(pos) {
+                        self.focus_window(Some(window.clone()), serial);
+                        let loc = self.space.element_location(&window).unwrap_or_default();
+                        let size = window.geometry().size;
+                        match hit {
+                            DecoHit::Close => {
+                                self.close_window(&window);
+                                return;
+                            }
+                            DecoHit::Minimize => {
+                                self.minimize_window(&window);
+                                return;
+                            }
+                            DecoHit::Maximize => {
+                                if window_ext::window_is_maximized(&window) {
+                                    self.unmaximize_window(&window);
+                                } else {
+                                    self.maximize_window(&window);
+                                }
+                                return;
+                            }
+                            DecoHit::Titlebar => {
+                                let id = window_ext::window_id(&window);
+                                let now = Instant::now();
+                                if let Some((prev_id, prev_t)) = self.last_titlebar_click {
+                                    if prev_id == id
+                                        && now.duration_since(prev_t) < Duration::from_millis(400)
+                                    {
+                                        self.last_titlebar_click = None;
+                                        if window_ext::window_is_maximized(&window) {
+                                            self.unmaximize_window(&window);
+                                        } else {
+                                            self.maximize_window(&window);
+                                        }
+                                        return;
+                                    }
+                                }
+                                self.last_titlebar_click = Some((id, now));
+                                let start_data = PointerGrabStartData {
+                                    focus: None,
+                                    button,
+                                    location: pos,
+                                };
+                                let grab = MoveSurfaceGrab {
+                                    start_data,
+                                    window,
+                                    initial_window_location: loc,
+                                };
+                                pointer.set_grab(self, grab, serial, Focus::Clear);
+                                return;
+                            }
+                            DecoHit::Resize(edges) => {
+                                let start_data = PointerGrabStartData {
+                                    focus: None,
+                                    button,
+                                    location: pos,
+                                };
+                                let grab = ResizeSurfaceGrab::start(
+                                    start_data,
+                                    window,
+                                    edges,
+                                    Rectangle::new(loc, size),
+                                );
+                                pointer.set_grab(self, grab, serial, Focus::Clear);
+                                return;
+                            }
+                        }
+                    }
+
+                    // Check interactive overlay/top layer-shell surfaces.
                     let layer_focus: Option<WlSurface> = self.space.outputs().next().and_then(|o| {
                         let out_geo = self.space.output_geometry(o)?;
                         let rel = pos - out_geo.loc.to_f64();

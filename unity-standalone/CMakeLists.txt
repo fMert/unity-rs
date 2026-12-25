@@ -31,3 +31,13 @@ target_link_libraries (unity-standalone
                        unity-shared-bamf
                        unity-shared-standalone
                        ${COMPIZ_LIB})
+
+add_executable (unity-wayland-shell WaylandShell.cpp)
+target_link_libraries (unity-wayland-shell
+                       dash-lib
+                       launcher-lib
+                       panel-lib
+                       unity-shared
+                       unity-shared-wayland
+                       unity-shared-wayland-factory
+                       ${COMPIZ_LIB})

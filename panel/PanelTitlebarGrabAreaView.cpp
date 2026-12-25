@@ -57,14 +57,20 @@ void PanelTitlebarGrabArea::SetGrabbed(bool enabled)
   if (!panel_window || !display)
     return;
 
+  Window xid = panel_window->GetInputWindowId();
+
   if (enabled && !grab_cursor_)
   {
-    grab_cursor_ = WindowManager::Default().GetCachedCursor(XC_fleur);
-    XDefineCursor(display, panel_window->GetInputWindowId(), grab_cursor_);
+    if (xid)
+    {
+      grab_cursor_ = WindowManager::Default().GetCachedCursor(XC_fleur);
+      XDefineCursor(display, xid, grab_cursor_);
+    }
   }
   else if (!enabled && grab_cursor_)
   {
-    XUndefineCursor(display, panel_window->GetInputWindowId());
+    if (xid)
+      XUndefineCursor(display, xid);
     grab_cursor_ = None;
   }
 }

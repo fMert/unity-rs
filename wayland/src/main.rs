@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Input, grabs and protocol handling adapted from Smithay Smallvil (LICENSE.smithay).
+mod decorations;
 mod grabs;
 mod handlers;
 mod input;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified, panic-free metadata and operations for both Wayland and XWayland windows.
 
+use crate::decorations::CachedDeco;
 use smithay::{
     desktop::Window,
     reexports::{
@@ -27,11 +28,24 @@ pub struct WindowMeta {
     pub inner: Mutex<WindowMetaInner>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WindowMetaInner {
     pub minimized: bool,
     pub saved_geometry: Option<Rectangle<i32, Logical>>,
     pub prefers_ssd: bool,
+    pub workspace: (u8, u8),
+    pub deco_cache: Option<CachedDeco>,
+}
+
+impl std::fmt::Debug for WindowMetaInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowMetaInner")
+            .field("minimized", &self.minimized)
+            .field("saved_geometry", &self.saved_geometry)
+            .field("prefers_ssd", &self.prefers_ssd)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
 }
 
 impl WindowMeta {
@@ -242,6 +256,20 @@ pub fn window_is_decorated(window: &Window) -> bool {
 pub fn window_set_prefers_ssd(window: &Window, ssd: bool) {
     if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
         g.prefers_ssd = ssd;
+    }
+}
+
+pub fn window_workspace(window: &Window) -> (u8, u8) {
+    WindowMeta::get_or_init(window)
+        .inner
+        .lock()
+        .map(|g| g.workspace)
+        .unwrap_or((0, 0))
+}
+
+pub fn window_set_workspace(window: &Window, ws: (u8, u8)) {
+    if let Ok(mut g) = WindowMeta::get_or_init(window).inner.lock() {
+        g.workspace = ws;
     }
 }
 
