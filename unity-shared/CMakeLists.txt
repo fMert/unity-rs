@@ -141,6 +141,14 @@ if (ENABLE_X_SUPPORT)
   add_dependencies (unity-shared-bamf unity-shared)
 endif()
 
+# wayland IPC window manager backend
+set (UNITY_SHARED_WAYLAND_SOURCES
+     WaylandWindowManager.cpp
+     )
+add_library (unity-shared-wayland STATIC ${UNITY_SHARED_WAYLAND_SOURCES})
+target_link_libraries (unity-shared-wayland ${LIBS})
+add_dependencies (unity-shared-wayland unity-shared)
+
 # standalone
 set (UNITY_SHARED_STANDALONE_SOURCES
      StandaloneWindowManager.cpp

@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 bitflags = "2"
-smithay = { version = "=0.7.1", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
+smithay = { version = "=0.7.1", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend", "xwayland"] }
 

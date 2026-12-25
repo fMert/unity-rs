@@ -175,6 +175,16 @@ bool Manager::Impl::UpdateWindow(::Window xid)
 
 Window::Ptr Manager::Impl::GetWindowByXid(::Window xid) const
 {
+  auto it = xid_windows_.find(xid);
+  if (it != xid_windows_.end())
+  {
+    if (auto win = it->second.lock())
+    {
+      if (win->GetCompWindow() && win->GetCompWindow()->id() == xid)
+        return win;
+    }
+  }
+
   for (auto const& pair : windows_)
   {
     if (pair.first->id() == xid)
@@ -362,6 +372,7 @@ Window::Ptr Manager::Impl::HandleWindow(CompWindow* cwin)
   std::weak_ptr<decoration::Window> weak_win(win);
   wimpl->framed.connect(sigc::bind(sigc::mem_fun(this, &Impl::OnWindowFrameChanged), weak_win));
   windows_[cwin] = win;
+  xid_windows_[cwin->id()] = weak_win;
 
   if (wimpl->frame_)
     framed_windows_[wimpl->frame_] = win;
@@ -417,6 +428,8 @@ Window::Ptr Manager::HandleWindow(CompWindow* cwin)
 
 void Manager::UnHandleWindow(CompWindow* cwin)
 {
+  if (cwin)
+    impl_->xid_windows_.erase(cwin->id());
   impl_->windows_.erase(cwin);
 }
 

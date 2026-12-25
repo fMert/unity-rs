@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from Smithay Smallvil (LICENSE.smithay) with full xdg_toplevel lifecycle
+// (maximize, unmaximize, fullscreen, minimize, destroy) and panic-free surface lookup.
+
+use crate::{
+    grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    window_ext, Unity,
+};
 use smithay::{
     delegate_xdg_shell,
     desktop::{
@@ -10,11 +18,11 @@ use smithay::{
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
-            protocol::{wl_seat, wl_surface::WlSurface},
+            protocol::{wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
             Resource,
         },
     },
-    utils::{Rectangle, Serial},
+    utils::{Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
         compositor::with_states,
         shell::xdg::{
@@ -24,22 +32,34 @@ use smithay::{
     },
 };
 
-use crate::{
-    grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
-    Unity,
-};
-
 impl XdgShellHandler for Unity {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        surface.with_pending_state(|s| {
-            s.states.set(xdg_toplevel::State::Activated);
-        });
         let window = Window::new_wayland_window(surface);
-        self.space.map_element(window, (0, 0), false);
+        let _ = window_ext::window_id(&window);
+        // Place at work area origin initially (preserves (0, 0) for rootful Xwayland & --test
+        // when no layer-shell exclusive zone is active).
+        let loc = self.work_area().loc;
+        self.space.map_element(window.clone(), loc, false);
+        let serial = SERIAL_COUNTER.next_serial();
+        self.focus_window(Some(window.clone()), serial);
+        self.emit_ipc_event("window_mapped", Some(&window));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let wl = surface.wl_surface();
+        let win = self.find_window_by_surface(wl);
+        if let Some(win) = win {
+            self.space.unmap_elem(&win);
+            self.emit_ipc_event("window_unmapped", Some(&win));
+            self.refocus_top_window();
+            self.dirty = true;
+        }
+        self.minimized_windows
+            .retain(|w| !window_ext::window_matches_surface(w, wl));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -62,21 +82,62 @@ impl XdgShellHandler for Unity {
         surface.send_repositioned(token);
     }
 
-    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.maximize_window(&win);
+        }
+    }
 
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.unmaximize_window(&win);
+        }
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.fullscreen_window(&win);
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.unfullscreen_window(&win);
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.minimize_window(&win);
+        }
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
-
-            let window = self
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
+            let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .find(|w| window_ext::window_matches_surface(w, wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
 
             let grab = MoveSurfaceGrab {
                 start_data,
@@ -95,27 +156,27 @@ impl XdgShellHandler for Unity {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
-
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
-
-            let window = self
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
+            let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .find(|w| window_ext::window_matches_surface(w, wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
             let initial_window_size = window.geometry().size;
-
-            surface.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-            });
-
-            surface.send_pending_configure();
 
             let grab = ResizeSurfaceGrab::start(
                 start_data,
@@ -124,16 +185,70 @@ impl XdgShellHandler for Unity {
                 Rectangle::new(initial_window_location, initial_window_size),
             );
 
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+                state.size = Some(initial_window_size);
+            });
+            surface.send_pending_configure();
+
             pointer.set_grab(self, grab, serial, Focus::Clear);
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // TODO popup grabs
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
+        let popup = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else {
+            return;
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            if keyboard.is_grabbed()
+                && !(keyboard.has_grab(serial)
+                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+            {
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                return;
+            }
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, smithay::desktop::PopupKeyboardGrab::new(&grab), serial);
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            if pointer.is_grabbed()
+                && !(pointer.has_grab(serial)
+                    || pointer.has_grab(grab.previous_serial().unwrap_or(serial)))
+            {
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                return;
+            }
+            pointer.set_grab(
+                self,
+                smithay::desktop::PopupPointerGrab::new(&grab),
+                serial,
+                Focus::Keep,
+            );
+        }
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.emit_ipc_event("window_updated", Some(&win));
+        }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        let win = self.find_window_by_surface(surface.wl_surface());
+        if let Some(win) = win {
+            self.emit_ipc_event("window_updated", Some(&win));
+        }
     }
 }
 
-// Xdg Shell
 delegate_xdg_shell!(Unity);
 
 fn check_grab(
@@ -142,58 +257,44 @@ fn check_grab(
     serial: Serial,
 ) -> Option<PointerGrabStartData<Unity>> {
     let pointer = seat.get_pointer()?;
-
-    // Check that this surface has a click grab.
     if !pointer.has_grab(serial) {
         return None;
     }
-
     let start_data = pointer.grab_start_data()?;
-
     let (focus, _) = start_data.focus.as_ref()?;
-    // If the focus was for a different surface, ignore the request.
     if !focus.id().same_client_as(&surface.id()) {
         return None;
     }
-
     Some(start_data)
 }
 
-/// Should be called on `WlSurface::commit`
+/// Should be called on `WlSurface::commit`.
 pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    // Handle toplevel commits.
     if let Some(window) = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned()
     {
         let initial_configure_sent = with_states(surface, |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .initial_configure_sent
+                .is_some_and(|d| d.lock().unwrap().initial_configure_sent)
         });
 
         if !initial_configure_sent {
-            window.toplevel().unwrap().send_configure();
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_configure();
+            }
         }
     }
 
-    // Handle popup commits.
     popups.commit(surface);
     if let Some(popup) = popups.find_popup(surface) {
-        match popup {
-            PopupKind::Xdg(ref xdg) => {
-                if !xdg.is_initial_configure_sent() {
-                    // NOTE: This should never fail as the initial configure is always
-                    // allowed.
-                    xdg.send_configure().expect("initial configure failed");
-                }
+        if let PopupKind::Xdg(ref xdg) = popup {
+            if !xdg.is_initial_configure_sent() {
+                let _ = xdg.send_configure();
             }
-            PopupKind::InputMethod(ref _input_method) => {}
         }
     }
 }
@@ -206,17 +307,20 @@ impl Unity {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+            .find(|w| window_ext::window_matches_surface(w, &root))
         else {
             return;
         };
+        let Some(output) = self.space.outputs().next() else {
+            return;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return;
+        };
+        let Some(window_geo) = self.space.element_geometry(window) else {
+            return;
+        };
 
-        let output = self.space.outputs().next().unwrap();
-        let output_geo = self.space.output_geometry(output).unwrap();
-        let window_geo = self.space.element_geometry(window).unwrap();
-
-        // The target geometry for the positioner should be relative to its parent's geometry, so
-        // we will compute that here.
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         target.loc -= window_geo.loc;

@@ -477,8 +477,9 @@ fn bundle() -> Result {
 
 fn main() -> Result {
     match env::args().nth(1).as_deref() {
-        Some("wayland") => wayland::preview(false),
-        Some("wayland-test") => wayland::preview(true),
+        Some("wayland") => wayland::preview(wayland::Mode::Unity),
+        Some("wayland-session") => wayland::preview(wayland::Mode::Session),
+        Some("wayland-test") => wayland::preview(wayland::Mode::Test),
         Some("verify") => sources(false).and_then(|_| wayland::verify()),
         Some("sources") => sources(true),
         Some("bundle") => bundle(),

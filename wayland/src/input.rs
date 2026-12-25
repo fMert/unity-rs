@@ -1,47 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Input handling (keyboard + Unity 7 compositor shortcuts in --session mode,
+//! absolute & relative pointer motion, click-to-focus, and scroll axes).
+
+use crate::{
+    state::Unity,
+    window_ext::{self, TileZone},
+};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
+    desktop::layer_map_for_output,
     input::{
-        keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        keyboard::{keysyms, FilterResult, ModifiersState},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::SERIAL_COUNTER,
+    wayland::shell::wlr_layer::Layer,
 };
 
-use crate::state::Unity;
+#[derive(Debug, Clone, Copy)]
+enum CompositorAction {
+    CloseFocused,
+    CycleFocus(bool),
+    MaximizeOrRestore,
+    RestoreOrMinimize,
+    Tile(TileZone),
+    ToggleShowDesktop,
+}
+
+fn match_unity_shortcut(mods: &ModifiersState, sym: u32) -> Option<CompositorAction> {
+    if mods.alt && !mods.ctrl && !mods.logo && sym == keysyms::KEY_F4 {
+        return Some(CompositorAction::CloseFocused);
+    }
+    if mods.alt && !mods.ctrl && !mods.logo && (sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab) {
+        return Some(CompositorAction::CycleFocus(mods.shift || sym == keysyms::KEY_ISO_Left_Tab));
+    }
+    if mods.logo && !mods.alt {
+        match sym {
+            keysyms::KEY_Up => return Some(CompositorAction::MaximizeOrRestore),
+            keysyms::KEY_Down => return Some(CompositorAction::RestoreOrMinimize),
+            keysyms::KEY_Left => return Some(CompositorAction::Tile(TileZone::Left)),
+            keysyms::KEY_Right => return Some(CompositorAction::Tile(TileZone::Right)),
+            keysyms::KEY_d | keysyms::KEY_D => return Some(CompositorAction::ToggleShowDesktop),
+            _ => {}
+        }
+    }
+    if mods.ctrl && mods.alt && !mods.logo {
+        match sym {
+            keysyms::KEY_KP_4 | keysyms::KEY_KP_Left => return Some(CompositorAction::Tile(TileZone::Left)),
+            keysyms::KEY_KP_6 | keysyms::KEY_KP_Right => return Some(CompositorAction::Tile(TileZone::Right)),
+            keysyms::KEY_KP_8 | keysyms::KEY_KP_Up => return Some(CompositorAction::Tile(TileZone::Top)),
+            keysyms::KEY_KP_2 | keysyms::KEY_KP_Down => return Some(CompositorAction::Tile(TileZone::Bottom)),
+            keysyms::KEY_KP_7 | keysyms::KEY_KP_Home => return Some(CompositorAction::Tile(TileZone::TopLeft)),
+            keysyms::KEY_KP_9 | keysyms::KEY_KP_Page_Up => return Some(CompositorAction::Tile(TileZone::TopRight)),
+            keysyms::KEY_KP_1 | keysyms::KEY_KP_End => return Some(CompositorAction::Tile(TileZone::BottomLeft)),
+            keysyms::KEY_KP_3 | keysyms::KEY_KP_Page_Down => return Some(CompositorAction::Tile(TileZone::BottomRight)),
+            keysyms::KEY_KP_5 | keysyms::KEY_KP_Begin => return Some(CompositorAction::MaximizeOrRestore),
+            _ => {}
+        }
+    }
+    None
+}
 
 impl Unity {
+    fn execute_action(&mut self, action: CompositorAction) {
+        match action {
+            CompositorAction::CloseFocused => {
+                if let Some(win) = self.focused_window() {
+                    self.close_window(&win);
+                }
+            }
+            CompositorAction::CycleFocus(reverse) => self.cycle_focus(reverse),
+            CompositorAction::MaximizeOrRestore => {
+                if let Some(win) = self.focused_window() {
+                    if window_ext::window_is_maximized(&win) {
+                        self.unmaximize_window(&win);
+                    } else {
+                        self.maximize_window(&win);
+                    }
+                }
+            }
+            CompositorAction::RestoreOrMinimize => {
+                if let Some(win) = self.focused_window() {
+                    if window_ext::window_is_fullscreen(&win) {
+                        self.unfullscreen_window(&win);
+                    } else if window_ext::window_is_maximized(&win) {
+                        self.unmaximize_window(&win);
+                    } else {
+                        self.minimize_window(&win);
+                    }
+                }
+            }
+            CompositorAction::Tile(zone) => {
+                if let Some(win) = self.focused_window() {
+                    self.tile_window(&win, zone);
+                }
+            }
+            CompositorAction::ToggleShowDesktop => self.toggle_show_desktop(),
+        }
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.dirty = true;
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
+                let state = event.state();
+                let handle_shortcuts = self.handle_shortcuts;
 
-                self.seat.get_keyboard().unwrap().input::<(), _>(
+                let action = self.seat.get_keyboard().unwrap().input::<CompositorAction, _>(
                     self,
                     event.key_code(),
-                    event.state(),
+                    state,
                     serial,
                     time,
-                    |_, _, _| FilterResult::Forward,
+                    |_, modifiers, keysym| {
+                        if handle_shortcuts && state == KeyState::Pressed {
+                            let sym = keysym.modified_sym().raw();
+                            if let Some(act) = match_unity_shortcut(modifiers, sym) {
+                                return FilterResult::Intercept(act);
+                            }
+                        }
+                        FilterResult::Forward
+                    },
                 );
+                if let Some(action) = action {
+                    self.execute_action(action);
+                }
             }
-            InputEvent::PointerMotion { .. } => {}
-            InputEvent::PointerMotionAbsolute { event, .. } => {
-                let output = self.space.outputs().next().unwrap();
-
-                let output_geo = self.space.output_geometry(output).unwrap();
-
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+            InputEvent::PointerMotion { event } => {
+                let output_geo = self.output_geometry();
+                let delta = event.delta();
+                let mut pos = self.pointer_location + delta;
+                pos.x = pos
+                    .x
+                    .clamp(output_geo.loc.x as f64, (output_geo.loc.x + output_geo.size.w - 1) as f64);
+                pos.y = pos
+                    .y
+                    .clamp(output_geo.loc.y as f64, (output_geo.loc.y + output_geo.size.h - 1) as f64);
+                self.pointer_location = pos;
 
                 let serial = SERIAL_COUNTER.next_serial();
-
+                let under = self.surface_under(pos);
                 let pointer = self.seat.get_pointer().unwrap();
+                pointer.motion(
+                    self,
+                    under.clone(),
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.relative_motion(
+                    self,
+                    under,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: event.delta_unaccel(),
+                        utime: event.time(),
+                    },
+                );
+                pointer.frame(self);
+            }
+            InputEvent::PointerMotionAbsolute { event, .. } => {
+                let Some(output) = self.space.outputs().next() else {
+                    return;
+                };
+                let Some(output_geo) = self.space.output_geometry(output) else {
+                    return;
+                };
 
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                self.pointer_location = pos;
+
+                let serial = SERIAL_COUNTER.next_serial();
+                let pointer = self.seat.get_pointer().unwrap();
                 let under = self.surface_under(pos);
 
                 pointer.motion(
@@ -57,37 +195,43 @@ impl Unity {
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
-                let keyboard = self.seat.get_keyboard().unwrap();
-
                 let serial = SERIAL_COUNTER.next_serial();
-
                 let button = event.button_code();
-
                 let button_state = event.state();
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
-                    if let Some((window, _loc)) = self
+                    let pos = pointer.current_location();
+                    // Check interactive overlay/top layer-shell surfaces first.
+                    let layer_focus: Option<WlSurface> = self.space.outputs().next().and_then(|o| {
+                        let out_geo = self.space.output_geometry(o)?;
+                        let rel = pos - out_geo.loc.to_f64();
+                        let map = layer_map_for_output(o);
+                        for layer in [Layer::Overlay, Layer::Top] {
+                            if let Some(surface) = map.layer_under(layer, rel) {
+                                if surface.can_receive_keyboard_focus() {
+                                    return Some(surface.wl_surface().clone());
+                                }
+                            }
+                        }
+                        None
+                    });
+
+                    if let Some(layer_surface) = layer_focus {
+                        if let Some(keyboard) = self.seat.get_keyboard() {
+                            keyboard.set_focus(self, Some(layer_surface), serial);
+                        }
+                    } else if let Some((window, _loc)) = self
                         .space
-                        .element_under(pointer.current_location())
+                        .element_under(pos)
                         .map(|(w, l)| (w.clone(), l))
                     {
-                        self.space.raise_element(&window, true);
-                        keyboard.set_focus(
-                            self,
-                            Some(window.toplevel().unwrap().wl_surface().clone()),
-                            serial,
-                        );
-                        self.space.elements().for_each(|window| {
-                            window.toplevel().unwrap().send_pending_configure();
-                        });
+                        if !window_ext::window_is_override_redirect(&window) {
+                            self.focus_window(Some(window), serial);
+                        }
                     } else {
-                        self.space.elements().for_each(|window| {
-                            window.set_activated(false);
-                            window.toplevel().unwrap().send_pending_configure();
-                        });
-                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                        self.focus_window(None, serial);
                     }
-                };
+                }
 
                 pointer.button(
                     self,

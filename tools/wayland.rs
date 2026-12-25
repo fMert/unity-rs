@@ -123,7 +123,15 @@ fn isolate() -> Command {
     cmd
 }
 
-pub fn preview(test: bool) -> Result {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Unity,
+    Session,
+    Test,
+}
+
+pub fn preview(mode: Mode) -> Result {
+    let test = mode == Mode::Test;
     let parent = if test {
         None
     } else {
@@ -173,9 +181,6 @@ pub fn preview(test: bool) -> Result {
         "XDG_RUNTIME_DIR",
         "/run/demo",
         "--setenv",
-        "LIBGL_ALWAYS_SOFTWARE",
-        "1",
-        "--setenv",
         "XDG_CURRENT_DESKTOP",
         "Unity",
         "--setenv",
@@ -187,7 +192,28 @@ pub fn preview(test: bool) -> Result {
         "--chdir",
         "/home/demo",
     ]);
+    let use_software = test
+        || env::var_os("UNITY_WAYLAND_SOFTWARE").is_some_and(|v| v != "0" && !v.is_empty())
+        || !Path::new("/dev/dri/renderD128").exists();
+    if use_software {
+        cmd.args(["--setenv", "LIBGL_ALWAYS_SOFTWARE", "1"]);
+    } else {
+        cmd.args(["--dev-bind-try", "/dev/dri", "/dev/dri"]);
+    }
     if let Some(socket) = parent {
+        for var in [
+            "XKB_DEFAULT_RULES",
+            "XKB_DEFAULT_MODEL",
+            "XKB_DEFAULT_LAYOUT",
+            "XKB_DEFAULT_VARIANT",
+            "XKB_DEFAULT_OPTIONS",
+        ] {
+            if let Ok(val) = env::var(var) {
+                if !val.is_empty() {
+                    cmd.args(["--setenv", var, &val]);
+                }
+            }
+        }
         cmd.arg("--ro-bind").arg(socket).args([
             "/run/parent",
             "--setenv",
@@ -196,7 +222,11 @@ pub fn preview(test: bool) -> Result {
             "dbus-run-session",
             "--",
             "unity-wayland",
-            "--unity",
+            if mode == Mode::Session {
+                "--session"
+            } else {
+                "--unity"
+            },
         ]);
     } else {
         fs::create_dir_all(".unity/captures")?;
@@ -213,7 +243,8 @@ pub fn preview(test: bool) -> Result {
             ".unity/captures",
             "/run/captures",
             "timeout",
-            "45",
+            "--kill-after=5",
+            "60",
             "xvfb-run",
             "-a",
             "-s",
@@ -224,6 +255,23 @@ pub fn preview(test: bool) -> Result {
             "-ec",
             r#"
                 GDK_BACKEND=wayland unity-wayland -- gtk3-demo --autoquit
+                unity-wayland --session sh -ec '
+                    test -n "$WAYLAND_DISPLAY"
+                    test -n "$DISPLAY"
+                    test -S "$UNITY_WAYLAND_IPC"
+                    python3 -c "
+import os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(os.environ[\"UNITY_WAYLAND_IPC\"])
+s.sendall(b\"{\\\"op\\\":\\\"ping\\\"}\\n{\\\"op\\\":\\\"get_workarea\\\"}\\n{\\\"op\\\":\\\"list_windows\\\"}\\n\")
+data = s.recv(4096).decode()
+assert \"\\\"pong\\\":true\" in data, data
+assert \"\\\"workarea\\\"\" in data, data
+assert \"\\\"windows\\\"\" in data, data
+s.close()
+"
+                    GDK_BACKEND=x11 gtk3-demo --autoquit
+                '
                 export TEST_X_DISPLAY="$DISPLAY"
                 exec unity-wayland -- unity-wayland --test
             "#,
@@ -231,7 +279,9 @@ pub fn preview(test: bool) -> Result {
     }
     let log_path = ".unity/wayland-session.log";
     let log = fs::File::create(log_path)?;
-    cmd.stdout(log.try_clone()?).stderr(log);
+    cmd.stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
     eprintln!("Unity Wayland session log: {log_path}");
     let status = cmd.status()?;
     if !status.success() {

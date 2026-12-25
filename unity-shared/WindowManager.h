@@ -34,6 +34,8 @@
 #else
 typedef unsigned long Window;
 typedef unsigned long Atom;
+typedef unsigned long Time;
+typedef unsigned long Cursor;
 #endif
 
 #include "unity-shared/Introspectable.h"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from Smithay Smallvil (LICENSE.smithay) with Unity Wayland & XWayland fixes.
+
 use crate::Unity;
 use smithay::{
     desktop::Window,
@@ -8,7 +11,7 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
 };
 
 pub struct MoveSurfaceGrab {
@@ -25,13 +28,18 @@ impl PointerGrab<Unity> for MoveSurfaceGrab {
         _focus: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        // While the grab is active, no client has pointer focus
+        // While the grab is active, no client has pointer focus.
         handle.motion(data, None, event);
 
         let delta = event.location - self.start_data.location;
-        let new_location = self.initial_window_location.to_f64() + delta;
-        data.space
-            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        let new_location = (self.initial_window_location.to_f64() + delta).to_i32_round();
+        data.space.map_element(self.window.clone(), new_location, false);
+        if let Some(x11) = self.window.x11_surface() {
+            let mut geo = x11.geometry();
+            geo.loc = new_location;
+            let _ = x11.configure(Rectangle::new(geo.loc, geo.size));
+        }
+        data.dirty = true;
     }
 
     fn relative_motion(
@@ -52,12 +60,7 @@ impl PointerGrab<Unity> for MoveSurfaceGrab {
     ) {
         handle.button(data, event);
 
-        // The button is a button code as defined in the
-        // Linux kernel's linux/input-event-codes.h header file, e.g. BTN_LEFT.
-        const BTN_LEFT: u32 = 0x110;
-
-        if !handle.current_pressed().contains(&BTN_LEFT) {
-            // No more buttons are pressed, release the grab.
+        if !handle.current_pressed().contains(&self.start_data.button) {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -151,5 +154,7 @@ impl PointerGrab<Unity> for MoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Unity) {}
+    fn unset(&mut self, data: &mut Unity) {
+        data.emit_ipc_event("geometry_changed", Some(&self.window));
+    }
 }

@@ -3,28 +3,28 @@
 mod grabs;
 mod handlers;
 mod input;
+mod ipc;
 mod preview;
 mod state;
+mod window_ext;
 mod winit;
 
-use smithay::reexports::{
-    calloop::EventLoop,
-    wayland_server::{Display, DisplayHandle},
+use smithay::{
+    reexports::{
+        calloop::EventLoop,
+        wayland_server::Display,
+    },
+    xwayland::{X11Wm, XWayland, XWaylandEvent},
 };
 pub use state::Unity;
 use std::{
     env,
-    process::{Child, Command},
+    ffi::OsString,
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-pub struct CalloopData {
-    state: Unity,
-    display_handle: DisplayHandle,
-    quit: bool,
-}
 
 struct Process(Child);
 impl Drop for Process {
@@ -34,78 +34,181 @@ impl Drop for Process {
     }
 }
 
+fn spawn_client(
+    program: &OsString,
+    args: &[OsString],
+    socket: &std::ffi::OsStr,
+    x_display: Option<u32>,
+    ipc_path: Option<&std::path::Path>,
+) -> Result<Child> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("WAYLAND_SOCKET");
+    if let Some(d) = x_display {
+        cmd.env("DISPLAY", format!(":{d}"));
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+    if let Some(ipc) = ipc_path {
+        cmd.env("UNITY_WAYLAND_IPC", ipc);
+    }
+    Ok(cmd.spawn()?)
+}
+
 fn main() -> Result {
     let mut args = env::args_os().skip(1);
     let mode = args
         .next()
-        .ok_or("Expected --unity, --test or -- COMMAND")?;
-    let mut event_loop = EventLoop::try_new()?;
+        .ok_or("Expected --unity, --session, --test or -- COMMAND")?;
+    let is_test = mode == "--test";
+    let is_session = mode == "--session";
+    let is_unity = mode == "--unity";
+    let is_exec = mode == "--";
+    if !(is_test || is_session || is_unity || is_exec) {
+        return Err("Unknown mode. Expected --unity, --session, --test or -- COMMAND".into());
+    }
+
+    let mut event_loop: EventLoop<'static, Unity> = EventLoop::try_new()?;
     let display = Display::new()?;
-    let display_handle = display.handle();
-    let state = Unity::new(&mut event_loop, display)?;
-    let mut data = CalloopData {
-        state,
-        display_handle,
-        quit: false,
-    };
-    let mut output = winit::OutputWindow::new(&mut event_loop, &mut data)?;
-    let socket = &data.state.socket_name;
-    let test = mode == "--test";
-    let child = if mode == "--" {
-        Command::new(args.next().ok_or("Missing Wayland application")?)
-            .args(args)
-            .env("WAYLAND_DISPLAY", socket)
-            .env("XDG_SESSION_TYPE", "wayland")
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .spawn()?
-    } else if mode == "--unity" || test {
-        preview::start(socket, output.size())?
-    } else {
-        return Err("Unknown mode".into());
-    };
+    let mut state = Unity::new(&mut event_loop, display, is_test, is_session)?;
+    let mut output = winit::OutputWindow::new(&mut event_loop, &mut state, is_session)?;
+    let socket = state.socket_name.clone();
+    let ipc_path = state.ipc.as_ref().map(|s| s.socket_path().to_path_buf());
+
+    let mut pending_session_cmd: Option<(OsString, Vec<OsString>)> = None;
+    let mut process: Option<Process> = None;
+
+    if is_exec {
+        let program = args.next().ok_or("Missing Wayland application")?;
+        let rest: Vec<OsString> = args.collect();
+        process = Some(Process(spawn_client(
+            &program,
+            &rest,
+            &socket,
+            None,
+            ipc_path.as_deref(),
+        )?));
+    } else if is_unity || is_test {
+        process = Some(Process(preview::start(&socket, output.size())?));
+    } else if is_session {
+        if let Some(program) = args.next() {
+            pending_session_cmd = Some((program, args.collect()));
+        }
+        // Start rootless XWayland managed by Smithay's X11Wm so X11 and native
+        // Wayland applications run side-by-side seamlessly.
+        let (xwayland, xw_client) = XWayland::spawn(
+            &state.display_handle,
+            None,
+            std::iter::empty::<(String, String)>(),
+            true,
+            Stdio::null(),
+            Stdio::inherit(),
+            |_| {},
+        )?;
+        let loop_handle = event_loop.handle();
+        event_loop.handle().insert_source(xwayland, move |event, _, state| match event {
+            XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => {
+                match X11Wm::start_wm(loop_handle.clone(), x11_socket, xw_client.clone()) {
+                    Ok(wm) => {
+                        state.xwm = Some(wm);
+                        state.xwayland_display = Some(display_number);
+                        eprintln!("Unity rootless XWayland ready on :{display_number}");
+                    }
+                    Err(err) => {
+                        eprintln!("Failed to start X11Wm: {err}");
+                    }
+                }
+            }
+            XWaylandEvent::Error => {
+                eprintln!("Rootless XWayland exited unexpectedly");
+            }
+        })?;
+    }
+
     eprintln!("Unity Wayland socket: {}", socket.to_string_lossy());
-    let mut process = Process(child);
+    if let Some(ref ipc) = ipc_path {
+        eprintln!("Unity Wayland IPC: {}", ipc.display());
+    }
+
     let mut session = None;
     let started = Instant::now();
     let mut rendered = false;
     let mut capture: Option<std::thread::JoinHandle<std::result::Result<(), String>>> = None;
     let mut next_draw = started;
+
     loop {
         let now = Instant::now();
-        let timeout = if data.state.dirty {
+        let timeout = if state.dirty {
             next_draw.saturating_duration_since(now)
         } else {
-            Duration::from_millis(100)
+            Duration::from_millis(50)
         };
-        event_loop.dispatch(timeout, &mut data)?;
-        if data.quit {
-            if test {
+        event_loop.dispatch(timeout, &mut state)?;
+        state.poll_ipc();
+
+        if state.quit {
+            if is_test {
                 return Err("Closed during test".into());
             }
             return Ok(());
         }
-        if let Some(status) = process.0.try_wait()? {
-            if mode == "--" && status.success() {
-                if !rendered {
-                    return Err("Client exited without a visible Wayland surface".into());
+
+        // Launch --session command once rootless XWayland is ready (or after short fallback).
+        if is_session && process.is_none() {
+            if let Some(display_num) = state.xwayland_display {
+                if let Some((program, rest)) = pending_session_cmd.take() {
+                    process = Some(Process(spawn_client(
+                        &program,
+                        &rest,
+                        &socket,
+                        Some(display_num),
+                        ipc_path.as_deref(),
+                    )?));
                 }
-                eprintln!("Wayland client rendered successfully");
-                return Ok(());
+            } else if pending_session_cmd.is_some() && started.elapsed() >= Duration::from_secs(5) {
+                if let Some((program, rest)) = pending_session_cmd.take() {
+                    process = Some(Process(spawn_client(
+                        &program,
+                        &rest,
+                        &socket,
+                        None,
+                        ipc_path.as_deref(),
+                    )?));
+                }
             }
-            return Err(format!("Child exited: {status}").into());
         }
-        if mode != "--" {
+
+        if let Some(ref mut proc_guard) = process {
+            if let Some(status) = proc_guard.0.try_wait()? {
+                if (is_exec || is_session) && status.success() {
+                    if is_exec && !rendered {
+                        return Err("Client exited without a visible Wayland surface".into());
+                    }
+                    eprintln!("Wayland client exited cleanly");
+                    return Ok(());
+                }
+                return Err(format!("Child exited: {status}").into());
+            }
+        }
+
+        if is_unity || is_test {
             preview::check_session(&mut session, started)?;
         }
-        data.state.space.refresh();
-        data.state.popups.cleanup();
-        if data.state.dirty && Instant::now() >= next_draw {
-            rendered |= output.draw(&data.state)?;
-            data.state.dirty = false;
+
+        state.space.refresh();
+        state.popups.cleanup();
+        if state.dirty && Instant::now() >= next_draw {
+            rendered |= output.draw(&mut state)?;
+            state.dirty = false;
             next_draw = Instant::now() + Duration::from_micros(16_667);
         }
-        data.display_handle.flush_clients()?;
+        state.display_handle.flush_clients()?;
+
         if capture.as_ref().is_some_and(|handle| handle.is_finished()) {
             return capture
                 .take()
@@ -114,7 +217,7 @@ fn main() -> Result {
                 .map_err(|_| "Capture thread failed")?
                 .map_err(Into::into);
         }
-        if test && capture.is_none() && started.elapsed() >= Duration::from_secs(7) {
+        if is_test && capture.is_none() && started.elapsed() >= Duration::from_secs(7) {
             if !rendered {
                 return Err("No Wayland frames submitted".into());
             }

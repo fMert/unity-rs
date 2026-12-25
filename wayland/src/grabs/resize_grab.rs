@@ -1,4 +1,8 @@
-use crate::Unity;
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from Smithay Smallvil (LICENSE.smithay) with panic-free Wayland/XWayland
+// support and proper grab cleanup.
+
+use crate::{window_ext, Unity};
 use smithay::{
     desktop::{Space, Window},
     input::pointer::{
@@ -35,18 +39,17 @@ bitflags::bitflags! {
 impl From<xdg_toplevel::ResizeEdge> for ResizeEdge {
     #[inline]
     fn from(x: xdg_toplevel::ResizeEdge) -> Self {
-        Self::from_bits(x as u32).unwrap()
+        Self::from_bits_truncate(x as u32)
     }
 }
 
 pub struct ResizeSurfaceGrab {
     start_data: PointerGrabStartData<Unity>,
     window: Window,
-
     edges: ResizeEdge,
-
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
+    finished: bool,
 }
 
 impl ResizeSurfaceGrab {
@@ -58,12 +61,14 @@ impl ResizeSurfaceGrab {
     ) -> Self {
         let initial_rect = initial_window_rect;
 
-        ResizeSurfaceState::with(window.toplevel().unwrap().wl_surface(), |state| {
-            *state = ResizeSurfaceState::Resizing {
-                edges,
-                initial_rect,
-            };
-        });
+        if let Some(surface) = window_ext::window_wl_surface(&window) {
+            ResizeSurfaceState::with(&surface, |state| {
+                *state = ResizeSurfaceState::Resizing {
+                    edges,
+                    initial_rect,
+                };
+            });
+        }
 
         Self {
             start_data,
@@ -71,6 +76,31 @@ impl ResizeSurfaceGrab {
             edges,
             initial_rect,
             last_window_size: initial_rect.size,
+            finished: false,
+        }
+    }
+
+    fn finish_resize(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(xdg) = self.window.toplevel() {
+            xdg.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Resizing);
+                state.size = Some(self.last_window_size);
+            });
+            xdg.send_pending_configure();
+            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
+                *state = ResizeSurfaceState::WaitingForLastCommit {
+                    edges: self.edges,
+                    initial_rect: self.initial_rect,
+                };
+            });
+        } else if let Some(surface) = window_ext::window_wl_surface(&self.window) {
+            ResizeSurfaceState::with(&surface, |state| {
+                *state = ResizeSurfaceState::Idle;
+            });
         }
     }
 }
@@ -83,11 +113,9 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
         _focus: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        // While the grab is active, no client has pointer focus
         handle.motion(data, None, event);
 
         let mut delta = event.location - self.start_data.location;
-
         let mut new_window_width = self.initial_rect.size.w;
         let mut new_window_height = self.initial_rect.size.h;
 
@@ -95,7 +123,6 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
             if self.edges.intersects(ResizeEdge::LEFT) {
                 delta.x = -delta.x;
             }
-
             new_window_width = (self.initial_rect.size.w as f64 + delta.x) as i32;
         }
 
@@ -103,43 +130,55 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
             if self.edges.intersects(ResizeEdge::TOP) {
                 delta.y = -delta.y;
             }
-
             new_window_height = (self.initial_rect.size.h as f64 + delta.y) as i32;
         }
 
-        let (min_size, max_size) =
-            compositor::with_states(self.window.toplevel().unwrap().wl_surface(), |states| {
+        let (min_size, max_size) = if let Some(xdg) = self.window.toplevel() {
+            compositor::with_states(xdg.wl_surface(), |states| {
                 let mut guard = states.cached_state.get::<SurfaceCachedState>();
-                let data = guard.current();
-                (data.min_size, data.max_size)
-            });
+                let cached = guard.current();
+                (cached.min_size, cached.max_size)
+            })
+        } else if let Some(x11) = self.window.x11_surface() {
+            (
+                x11.min_size().unwrap_or_default(),
+                x11.max_size().unwrap_or_default(),
+            )
+        } else {
+            (Size::default(), Size::default())
+        };
 
         let min_width = min_size.w.max(1);
         let min_height = min_size.h.max(1);
-
-        let max_width = if max_size.w == 0 {
-            i32::MAX
-        } else {
-            max_size.w
-        };
-        let max_height = if max_size.h == 0 {
-            i32::MAX
-        } else {
-            max_size.h
-        };
+        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w };
+        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h };
 
         self.last_window_size = Size::from((
-            new_window_width.max(min_width).min(max_width),
-            new_window_height.max(min_height).min(max_height),
+            new_window_width.clamp(min_width, max_width),
+            new_window_height.clamp(min_height, max_height),
         ));
 
-        let xdg = self.window.toplevel().unwrap();
-        xdg.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Resizing);
-            state.size = Some(self.last_window_size);
-        });
-
-        xdg.send_pending_configure();
+        if let Some(xdg) = self.window.toplevel() {
+            xdg.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+                state.size = Some(self.last_window_size);
+            });
+            xdg.send_pending_configure();
+        } else if let Some(x11) = self.window.x11_surface() {
+            let mut new_loc = self.initial_rect.loc;
+            if self.edges.intersects(ResizeEdge::LEFT) {
+                new_loc.x =
+                    self.initial_rect.loc.x + (self.initial_rect.size.w - self.last_window_size.w);
+            }
+            if self.edges.intersects(ResizeEdge::TOP) {
+                new_loc.y =
+                    self.initial_rect.loc.y + (self.initial_rect.size.h - self.last_window_size.h);
+            }
+            let rect = Rectangle::new(new_loc, self.last_window_size);
+            let _ = x11.configure(rect);
+            data.space.map_element(self.window.clone(), new_loc, false);
+        }
+        data.dirty = true;
     }
 
     fn relative_motion(
@@ -160,28 +199,9 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
     ) {
         handle.button(data, event);
 
-        // The button is a button code as defined in the
-        // Linux kernel's linux/input-event-codes.h header file, e.g. BTN_LEFT.
-        const BTN_LEFT: u32 = 0x110;
-
-        if !handle.current_pressed().contains(&BTN_LEFT) {
-            // No more buttons are pressed, release the grab.
+        if !handle.current_pressed().contains(&self.start_data.button) {
+            self.finish_resize();
             handle.unset_grab(self, data, event.serial, event.time, true);
-
-            let xdg = self.window.toplevel().unwrap();
-            xdg.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-                state.size = Some(self.last_window_size);
-            });
-
-            xdg.send_pending_configure();
-
-            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
         }
     }
 
@@ -274,26 +294,22 @@ impl PointerGrab<Unity> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Unity) {}
+    fn unset(&mut self, data: &mut Unity) {
+        self.finish_resize();
+        data.emit_ipc_event("geometry_changed", Some(&self.window));
+    }
 }
 
-/// State of the resize operation.
-///
-/// It is stored inside of WlSurface,
-/// and can be accessed using [`ResizeSurfaceState::with`]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 enum ResizeSurfaceState {
     #[default]
     Idle,
     Resizing {
         edges: ResizeEdge,
-        /// The initial window size and location.
         initial_rect: Rectangle<i32, Logical>,
     },
-    /// Resize is done, we are now waiting for last commit, to do the final move
     WaitingForLastCommit {
         edges: ResizeEdge,
-        /// The initial window size and location.
         initial_rect: Rectangle<i32, Logical>,
     },
 }
@@ -306,7 +322,6 @@ impl ResizeSurfaceState {
         compositor::with_states(surface, |states| {
             states.data_map.insert_if_missing(RefCell::<Self>::default);
             let state = states.data_map.get::<RefCell<Self>>().unwrap();
-
             cb(&mut state.borrow_mut())
         })
     }
@@ -321,9 +336,7 @@ impl ResizeSurfaceState {
                 edges,
                 initial_rect,
             } => {
-                // The resize is done, let's go back to idle
                 *self = Self::Idle;
-
                 Some((edges, initial_rect))
             }
             Self::Idle => None,
@@ -331,11 +344,11 @@ impl ResizeSurfaceState {
     }
 }
 
-/// Should be called on `WlSurface::commit`
+/// Should be called on `WlSurface::commit`.
 pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
     let window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| window_ext::window_matches_surface(w, surface))
         .cloned()?;
 
     let mut window_loc = space.element_location(&window)?;
@@ -345,8 +358,6 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
         state
             .commit()
             .and_then(|(edges, initial_rect)| {
-                // If the window is being resized by top or left, its location must be adjusted
-                // accordingly.
                 edges.intersects(ResizeEdge::TOP_LEFT).then(|| {
                     let new_x = edges
                         .intersects(ResizeEdge::LEFT)
@@ -370,7 +381,6 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
     }
 
     if new_loc.x.is_some() || new_loc.y.is_some() {
-        // If TOP or LEFT side of the window got resized, we have to move it
         space.map_element(window, window_loc, false);
     }
 

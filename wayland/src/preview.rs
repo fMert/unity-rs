@@ -13,6 +13,8 @@ pub fn start(socket: &OsStr, size: Size<i32, Physical>) -> Result<Child> {
     if !Path::new("/.preview-packages").exists() {
         return Err("Use ./unity-rs wayland to start the isolated preview".into());
     }
+    let _ = std::fs::remove_file("/tmp/.X11-unix/X0");
+    let _ = std::fs::remove_file("/tmp/.X0-lock");
     Ok(Command::new("Xwayland")
         .env("WAYLAND_DISPLAY", socket)
         .env_remove("DISPLAY")
