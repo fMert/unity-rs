@@ -15,7 +15,7 @@ use smithay::{
                 element::TextureShaderElement, ffi, GlesError, GlesRenderer, GlesTexProgram,
                 GlesTexture, Uniform, UniformName, UniformType,
             },
-            utils::draw_render_elements,
+            utils::{draw_render_elements, CommitCounter},
             Bind, Color32F, ContextId, Frame, Offscreen, Renderer, Texture, TextureFilter,
         },
     },
@@ -241,12 +241,45 @@ fn compute_region_crop(
     }
 }
 
+// Preserve the original pixel grid and enough neighboring samples for every
+// mip level. When only the launcher is translucent we need just a left strip.
+pub fn capture_size(
+    output: Size<i32, Physical>,
+    scale: Scale<f64>,
+    layers: &[crate::shell::ShellLayer],
+) -> Option<Size<i32, Physical>> {
+    let right = layers.iter().filter(|(_, _, blur)| *blur)
+        .map(|(rect, _, _)| rect.loc.x + rect.size.w).max()?;
+    let step = 1 << DEFAULT_BLUR_PASSES;
+    let width = (right as f64 * scale.x).ceil() as i32;
+    let padded = ((width + step - 1) / step + 8) * step;
+    Some((padded.min(output.w), output.h).into())
+}
+
+#[derive(Debug, PartialEq)]
+struct SceneElement {
+    id: Id,
+    commit: CommitCounter,
+    geometry: Rectangle<i32, Physical>,
+    source: Rectangle<f64, BufferCoord>,
+    transform: Transform,
+    alpha: f32,
+}
+
+#[derive(Debug, PartialEq)]
+struct Scene {
+    elements: Vec<SceneElement>,
+    clear: [f32; 4],
+    scale: Scale<f64>,
+}
+
 /// GPU-resident Dual-Kawase blur pipeline backed by Smithay's [`GlesRenderer`].
 ///
 /// Shaders and scratch offscreen `GlesTexture`s are allocated lazily and reused across
 /// frames as long as output size, pass count, and GL context remain unchanged.
 #[derive(Debug, Default)]
 pub struct BlurPipeline {
+    previous: Option<Scene>,
     down_prog: Option<GlesTexProgram>,
     up_prog: Option<GlesTexProgram>,
     scene_tex: Option<GlesTexture>,
@@ -277,6 +310,7 @@ impl BlurPipeline {
 
     /// Drops cached offscreen textures so they will be reallocated on the next blur pass.
     pub fn invalidate(&mut self) {
+        self.previous = None;
         self.scene_tex = None;
         self.mip_textures.clear();
         self.output_blur_tex = None;
@@ -330,6 +364,28 @@ impl BlurPipeline {
             eprintln!("unity-wayland: GPU blur resource setup failed: {err}");
             return None;
         }
+
+        let bounds = Rectangle::from_size(size);
+        let scene = Scene {
+            clear: clear_color,
+            scale,
+            elements: elements.iter().filter_map(|element| {
+                let geometry = element.geometry(scale);
+                geometry.overlaps(bounds).then(|| SceneElement {
+                    id: element.id().clone(),
+                    commit: element.current_commit(),
+                    geometry,
+                    source: element.src(),
+                    transform: element.transform(),
+                    alpha: element.alpha(),
+                })
+            }).collect(),
+        };
+        if self.previous.as_ref() == Some(&scene) {
+            return self.output_blur_tex.clone();
+        }
+        // Never reuse a partially rendered texture after a failed pass.
+        self.previous = None;
 
         let context_id = renderer.context_id();
         let down_prog = self.down_prog.clone()?;
@@ -405,6 +461,7 @@ impl BlurPipeline {
             }
         }
 
+        self.previous = Some(scene);
         let _ = renderer.cleanup_texture_cache();
         self.output_blur_tex.clone()
     }
@@ -506,6 +563,7 @@ impl BlurPipeline {
             || self.mip_textures.len() != passes;
 
         if need_buffers {
+            self.previous = None;
             self.scene_tex = Some(create_offscreen_texture(renderer, size)?);
             self.output_blur_tex = Some(create_offscreen_texture(renderer, size)?);
             let mip_sizes = kawase_mip_sizes(size, passes);

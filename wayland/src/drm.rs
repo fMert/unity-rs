@@ -65,13 +65,15 @@ const SUPPORTED_FORMATS: &[Fourcc] = &[
 ];
 
 type GbmDrmCompositor =
-    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Option<u64>, DrmDeviceFd>;
 
 struct DrmOutputSurface {
     connector: connector::Handle,
     output: Output,
     global_id: GlobalId,
     compositor: GbmDrmCompositor,
+    presented_lock: Option<u64>,
+    blur: BlurPipeline,
     waiting_for_vblank: bool,
     pending_redraw: bool,
 }
@@ -82,7 +84,7 @@ struct GpuDevice {
     drm: DrmDevice,
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
-    blur: BlurPipeline,
+    cursors: crate::cursor::Cursors,
     surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
     registration_token: RegistrationToken,
 }
@@ -256,7 +258,8 @@ impl DrmBackend {
                 let scale = Scale::from(output.current_scale().fractional_scale());
                 let (elements, clear_color, output_visible) = build_output_elements(
                     &mut gpu.renderer,
-                    &mut gpu.blur,
+                    &mut surface.blur,
+                    &mut gpu.cursors,
                     state,
                     output,
                     output_geo.loc,
@@ -265,6 +268,10 @@ impl DrmBackend {
                 );
                 any_visible |= output_visible;
 
+                // Force a fresh scanout for this lock even if the old frame was black.
+                if state.pending_lock.is_some() && surface.presented_lock != Some(state.lock_generation) {
+                    surface.compositor.reset_buffer_ages();
+                }
                 match surface
                     .compositor
                     .render_frame::<GlesRenderer, UnityRenderElement>(
@@ -285,16 +292,10 @@ impl DrmBackend {
                         drop(frame_result);
 
                         if !is_empty {
-                            match surface.compositor.queue_frame(()) {
+                            match surface.compositor.queue_frame(state.session_locked.then_some(state.lock_generation)) {
                                 Ok(()) => {
                                     surface.waiting_for_vblank = true;
                                     any_visible = true;
-                                    if state.session_locked {
-                                        if let Some(lock) = state.pending_lock.take() {
-                                            lock.lock();
-                                            state.emit_ipc_event("session_locked", None);
-                                        }
-                                    }
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -305,12 +306,6 @@ impl DrmBackend {
                             }
                         } else {
                             send_output_frames(state, output);
-                            if state.session_locked {
-                                if let Some(lock) = state.pending_lock.take() {
-                                    lock.lock();
-                                    state.emit_ipc_event("session_locked", None);
-                                }
-                            }
                         }
                     }
                     Err(err) => {
@@ -323,16 +318,29 @@ impl DrmBackend {
             }
         }
 
+        inner.confirm_lock(state);
         Ok(any_visible)
     }
 }
 
 impl DrmInner {
+    fn confirm_lock(&self, state: &mut Unity) {
+        if state.pending_lock.is_none() || !self.session.is_active() { return; }
+        let outputs = self.gpus.values().flat_map(|gpu| gpu.surfaces.values());
+        if all_outputs_locked(state.lock_generation, outputs.map(|s| s.presented_lock)) {
+            if let Some(lock) = state.pending_lock.take() {
+                lock.lock();
+                state.emit_ipc_event("session_locked", None);
+            }
+        }
+    }
+
     fn on_pause(&mut self) {
         self.libinput.suspend();
         for gpu in self.gpus.values_mut() {
             gpu.drm.pause();
             for surface in gpu.surfaces.values_mut() {
+                surface.presented_lock = None;
                 surface.waiting_for_vblank = false;
                 surface.pending_redraw = false;
             }
@@ -444,7 +452,7 @@ impl DrmInner {
             drm,
             gbm,
             renderer,
-            blur: BlurPipeline::new(),
+            cursors: crate::cursor::Cursors::new(),
             surfaces: HashMap::new(),
             registration_token,
         };
@@ -483,6 +491,7 @@ impl DrmInner {
         if let Some(gpu) = guard.gpus.remove(&node) {
             guard.loop_handle.remove(gpu.registration_token);
             for surface in gpu.surfaces.into_values() {
+                state.lock_surfaces.remove(&surface.output);
                 state.space.unmap_output(&surface.output);
                 state
                     .display_handle
@@ -507,11 +516,14 @@ impl DrmInner {
             return;
         };
 
-        if let Err(err) = surface.compositor.frame_submitted() {
-            eprintln!(
-                "DRM frame_submitted failed on {}: {err}",
-                surface.output.name()
-            );
+        match surface.compositor.frame_submitted() {
+            Ok(Some(generation)) => surface.presented_lock = generation,
+            Ok(None) => return,
+            Err(err) => {
+                surface.presented_lock = None;
+                surface.pending_redraw = true;
+                eprintln!("DRM frame_submitted failed on {}: {err}", surface.output.name());
+            }
         }
         surface.waiting_for_vblank = false;
         send_output_frames(state, &surface.output);
@@ -520,6 +532,7 @@ impl DrmInner {
             surface.pending_redraw = false;
             state.dirty = true;
         }
+        self.confirm_lock(state);
     }
 
     fn scan_connectors(&mut self, node: DrmNode, state: &mut Unity) {
@@ -554,6 +567,7 @@ impl DrmInner {
             .collect();
         for crtc in disconnected_crtcs {
             if let Some(surface) = gpu.surfaces.remove(&crtc) {
+                state.lock_surfaces.remove(&surface.output);
                 state.space.unmap_output(&surface.output);
                 state
                     .display_handle
@@ -656,6 +670,8 @@ impl DrmInner {
                     output,
                     global_id,
                     compositor,
+                    presented_lock: None,
+                    blur: BlurPipeline::new(),
                     waiting_for_vblank: false,
                     pending_redraw: false,
                 },
@@ -687,6 +703,9 @@ impl DrmInner {
                 layer_map_for_output(output).arrange();
                 x += width;
             }
+        }
+        if let Some((pos, _)) = state.clamp_pointer(state.pointer_location) {
+            state.pointer_location = pos;
         }
         state.emit_ipc_event("workarea_changed", None);
     }
@@ -748,13 +767,14 @@ fn vt_switch_target(state: &Unity, keycode: Keycode) -> Option<i32> {
 fn build_output_elements(
     renderer: &mut GlesRenderer,
     blur: &mut BlurPipeline,
+    cursors: &mut crate::cursor::Cursors,
     state: &mut Unity,
     output: &Output,
     output_loc: Point<i32, smithay::utils::Logical>,
     output_size: smithay::utils::Size<i32, smithay::utils::Logical>,
     scale: Scale<f64>,
 ) -> (Vec<UnityRenderElement>, [f32; 4], bool) {
-    let mut cursor_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+    let mut cursor_elements: Vec<UnityRenderElement> = Vec::new();
     if let CursorImageStatus::Surface(ref surface) = state.cursor_status {
         let hotspot = with_states(surface, |states| {
             states
@@ -766,7 +786,7 @@ fn build_output_elements(
         });
         let cursor_pos = (state.pointer_location - output_loc.to_f64() - hotspot.to_f64())
             .to_physical_precise_round(scale);
-        cursor_elements = render_elements_from_surface_tree(
+        let surface_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = render_elements_from_surface_tree(
             renderer,
             surface,
             cursor_pos,
@@ -774,16 +794,22 @@ fn build_output_elements(
             1.0,
             Kind::Cursor,
         );
+        cursor_elements.extend(surface_elements.into_iter().map(UnityRenderElement::from));
+    } else if let CursorImageStatus::Named(icon) = state.cursor_status {
+        let cursor = cursors.get(icon);
+        let loc = (state.pointer_location - output_loc.to_f64() - cursor.hotspot).to_physical(scale);
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer, loc, &cursor.buffer, None, None, None, Kind::Cursor,
+        ) {
+            cursor_elements.push(UnityRenderElement::from(element));
+        }
     }
 
     if state.session_locked {
         // ext-session-lock-v1 security guarantee: never expose desktop windows while locked.
-        let mut elements: Vec<UnityRenderElement> = cursor_elements
-            .into_iter()
-            .map(UnityRenderElement::from)
-            .collect();
+        let mut elements = cursor_elements;
         let mut visible = false;
-        for lock_surface in &state.lock_surfaces {
+        if let Some(lock_surface) = state.lock_surfaces.get(output) {
             visible = true;
             let lock_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 render_elements_from_surface_tree(
@@ -880,23 +906,7 @@ fn build_output_elements(
     }
 
     let phys_size = output_size.to_physical_precise_round(scale);
-    let blurred_tex = if state.ssd_enabled && state.shell.is_some() {
-        blur.blur_elements_scaled(
-            renderer,
-            phys_size,
-            scale,
-            &desktop_elements,
-            [0.18, 0.04, 0.14, 1.0],
-            crate::blur::DEFAULT_BLUR_PASSES,
-        )
-    } else {
-        None
-    };
-
-    let mut elements: Vec<UnityRenderElement> = cursor_elements
-        .into_iter()
-        .map(UnityRenderElement::from)
-        .collect();
+    let mut elements = cursor_elements;
 
     if state.ssd_enabled && state.shell.is_some() {
         let snapshots = state.shell_window_snapshots();
@@ -922,6 +932,12 @@ fn build_output_elements(
                 spread_active,
                 expo_active,
             );
+            let blurred_tex = crate::blur::capture_size(phys_size, scale, &layers).and_then(|capture| {
+                blur.blur_elements_scaled(
+                    renderer, capture, scale, &desktop_elements,
+                    [0.18, 0.04, 0.14, 1.0], crate::blur::DEFAULT_BLUR_PASSES,
+                ).map(|texture| (texture, capture))
+            });
             for (rect, buf, needs_blur) in layers {
                 let phys_loc = rect.loc.to_physical_precise_round(scale);
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -937,8 +953,8 @@ fn build_output_elements(
                     visible = true;
                 }
                 if needs_blur {
-                    if let Some(ref btex) = blurred_tex {
-                        if let Some(blur_elem) = blur.region_element(btex, phys_size, rect, scale) {
+                    if let Some((ref btex, capture)) = blurred_tex {
+                        if let Some(blur_elem) = blur.region_element(btex, capture, rect, scale) {
                             elements.push(UnityRenderElement::from(blur_elem));
                         }
                     }
@@ -961,7 +977,7 @@ fn build_output_elements(
 fn send_output_frames(state: &Unity, output: &Output) {
     let elapsed = state.start_time.elapsed();
     if state.session_locked {
-        for lock_surface in &state.lock_surfaces {
+        if let Some(lock_surface) = state.lock_surfaces.get(output) {
             smithay::desktop::utils::send_frames_surface_tree(
                 lock_surface.wl_surface(),
                 output,
@@ -982,4 +998,19 @@ fn send_output_frames(state: &Unity, output: &Output) {
             });
         }
     }
+}
+
+// Only a completed page flip counts. A desktop frame still in flight, a new
+// connector, or a frame from a previous lock must never satisfy this barrier.
+fn all_outputs_locked(generation: u64, mut presented: impl Iterator<Item = Option<u64>>) -> bool {
+    presented.next() == Some(Some(generation)) && presented.all(|v| v == Some(generation))
+}
+
+#[test]
+fn lock_waits_for_every_output_in_the_current_generation() {
+    assert!(!all_outputs_locked(2, [].into_iter()));
+    assert!(!all_outputs_locked(2, [Some(2), None].into_iter()));
+    assert!(!all_outputs_locked(2, [Some(1), Some(2)].into_iter()));
+    assert!(all_outputs_locked(2, [Some(2), Some(2)].into_iter()));
+    assert!(all_outputs_locked(2, [Some(2)].into_iter()));
 }

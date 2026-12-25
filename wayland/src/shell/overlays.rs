@@ -36,7 +36,7 @@ const HUD_SEARCH_H: i32 = 42;
 const HUD_ROW_H: i32 = 36;
 const HUD_MAX_RESULTS: usize = 5;
 
-const SESSION_BUTTON_COUNT: usize = 4;
+const SESSION_BUTTON_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Copy)]
 struct LensSpec {
@@ -83,6 +83,7 @@ const SESSION_BUTTONS: [(&str, &str, &str); SESSION_BUTTON_COUNT] = [
     ("Suspend", "suspend.png", "suspend_highlight.png"),
     ("Restart", "restart.png", "restart_highlight.png"),
     ("Shut Down", "shutdown.png", "shutdown_highlight.png"),
+    ("Log Out", "logout.png", "logout_highlight.png"),
 ];
 
 #[derive(Debug, Clone)]
@@ -192,7 +193,7 @@ impl OverlayState {
                 Some(Rectangle::new(Point::from((x, y)), Size::from((w, h))))
             }
             ShellOverlay::SessionDialog { .. } => {
-                let w = 420.min((output_size.w - 40).max(280));
+                let w = 515.min((output_size.w - 40).max(280));
                 let h = 170;
                 let x = (output_size.w - w) / 2;
                 let y = (output_size.h - h) / 2;
@@ -1450,7 +1451,7 @@ impl OverlayState {
         let btn_y = 60;
         let clamped_sel = selected.min(SESSION_BUTTON_COUNT - 1);
 
-        for (i, (label, _normal_file, _hl_file)) in SESSION_BUTTONS.iter().enumerate() {
+        for (i, (label, normal_file, hl_file)) in SESSION_BUTTONS.iter().enumerate() {
             let cx = 20 + (i as i32) * spacing + spacing / 2;
             let active = i == clamped_sel || self.hovered_session_idx == Some(i);
 
@@ -1467,13 +1468,12 @@ impl OverlayState {
                 }
             }
 
-            draw_session_icon_fallback(
-                &mut pixmap,
-                cx as f32,
-                (btn_y + btn_size / 2) as f32,
-                i,
-                active,
-            );
+            let icon = if active { hl_file } else { normal_file };
+            if let Some(img) = super::load_unity_resource(assets, icon, 56, 56) {
+                assets::blit_rgba(pixmap.data_mut(), w, h, &img, cx - btn_size / 2, btn_y, 1.0);
+            } else {
+                draw_session_icon_fallback(&mut pixmap, cx as f32, (btn_y + btn_size / 2) as f32, i, active);
+            }
 
             let lw = assets::measure_text(label, 12.5, active);
             assets::draw_text(
@@ -1517,7 +1517,9 @@ fn session_button_command(idx: usize) -> ShellCommand {
         0 => ShellCommand::LockSession,
         1 => ShellCommand::PowerAction("suspend".to_string()),
         2 => ShellCommand::PowerAction("reboot".to_string()),
-        _ => ShellCommand::PowerAction("shutdown".to_string()),
+        3 => ShellCommand::PowerAction("shutdown".to_string()),
+        4 => ShellCommand::LogoutSession,
+        _ => ShellCommand::None,
     }
 }
 
@@ -1860,7 +1862,8 @@ fn draw_session_icon_fallback(pixmap: &mut Pixmap, cx: f32, cy: f32, idx: usize,
         0 => "L",
         1 => "Z",
         2 => "R",
-        _ => "P",
+        3 => "P",
+        _ => "O",
     };
     let tw = assets::measure_text(ch, 18.0, true);
     let pw = pixmap.width() as i32;

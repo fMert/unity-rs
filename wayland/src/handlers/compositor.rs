@@ -39,7 +39,7 @@ impl CompositorHandler for Unity {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
-        self.lock_surfaces.retain(|lock| lock.wl_surface() != surface);
+        self.lock_surfaces.retain(|_, lock| lock.wl_surface() != surface);
         self.idle_inhibitors.retain(|s| s != surface);
         self.idle_notifier_state.set_is_inhibited(!self.idle_inhibitors.is_empty());
         self.dirty = true;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native Rust Unity 7 Wayland Shell orchestrating the Top Panel (`24px`),
+//! Native Rust Unity 7 Wayland Shell orchestrating the Top Panel (`30px`),
 //! Left Launcher (`64px`), Dash, HUD, Alt+Tab Switcher, Keyboard Shortcuts,
 //! Session Dialog, D-Bus Global Menu / Indicators, and Chameleon wallpaper.
 
@@ -24,7 +24,7 @@ use std::path::Path;
 use tiny_skia::{Color, Pixmap};
 
 /// Classic Unity 7 Top Panel height in logical pixels.
-pub const PANEL_HEIGHT: i32 = 24;
+pub const PANEL_HEIGHT: i32 = 30;
 /// Classic Unity 7 Left Launcher width in logical pixels.
 pub const LAUNCHER_WIDTH: i32 = 64;
 
@@ -101,7 +101,7 @@ pub struct UnityShell {
     super_held: bool,
     alt_held: bool,
     chameleon_rgb: [u8; 3],
-    wallpaper_cache: Option<(Size<i32, Logical>, MemoryRenderBuffer)>,
+    wallpaper_cache: Vec<(Size<i32, Logical>, MemoryRenderBuffer, [u8; 3])>,
     ssd_atlas_cache: Option<Option<Vec<u8>>>,
     last_active_window_id: Option<u64>,
     last_requested_menu: Option<ActiveMenuMetaKey>,
@@ -126,7 +126,7 @@ impl UnityShell {
             super_held: false,
             alt_held: false,
             chameleon_rgb: [0x38, 0x10, 0x2a],
-            wallpaper_cache: None,
+            wallpaper_cache: Vec::new(),
             ssd_atlas_cache: None,
             last_active_window_id: None,
             last_requested_menu: None,
@@ -153,7 +153,6 @@ impl UnityShell {
     /// menus or system indicators updated and a redraw is needed.
     pub fn tick(
         &mut self,
-        _windows: &[ShellWindowSnapshot],
         active_window_id: Option<u64>,
         active_window_meta: Option<(String, String, String, String, String, String, String)>,
     ) -> bool {
@@ -181,8 +180,8 @@ impl UnityShell {
                     win_id, app_id, am_srv, am_path, gtk_bus, gtk_mb, gtk_am, gtk_win,
                 );
             }
-        } else if active_window_id.is_none() {
-            self.last_requested_menu = None;
+        } else if self.last_requested_menu.take().is_some() {
+            self.services.clear_menu();
         }
 
         self.services.take_dirty()
@@ -191,17 +190,21 @@ impl UnityShell {
     /// Return the cached wallpaper `MemoryRenderBuffer` for `output_size` (and update Chameleon RGB).
     pub fn wallpaper_buffer(&mut self, output_size: Size<i32, Logical>) -> &MemoryRenderBuffer {
         let size = Size::from((output_size.w.max(1), output_size.h.max(1)));
-        let needs_build = self
-            .wallpaper_cache
-            .as_ref()
-            .is_none_or(|(cached_sz, _)| *cached_sz != size);
-        if needs_build {
-            let (img, chameleon) = self.assets.load_wallpaper(size.w as u32, size.h as u32);
-            self.chameleon_rgb = chameleon;
-            let buf = rgba_image_to_memory_buffer(&img);
-            self.wallpaper_cache = Some((size, buf));
+        // Keep one buffer per recently used resolution. Alternating two monitors
+        // must not run gsettings, decode and resample the wallpaper every frame.
+        if let Some(i) = self.wallpaper_cache.iter().position(|(sz, _, _)| *sz == size) {
+            let hit = self.wallpaper_cache.remove(i);
+            self.wallpaper_cache.push(hit);
+        } else {
+            if self.wallpaper_cache.len() >= 4 {
+                self.wallpaper_cache.remove(0);
+            }
+            let (img, rgb) = self.assets.load_wallpaper(size.w as u32, size.h as u32);
+            self.wallpaper_cache.push((size, rgba_image_to_memory_buffer(&img), rgb));
         }
-        &self.wallpaper_cache.as_ref().unwrap().1
+        let (_, buffer, rgb) = self.wallpaper_cache.last().unwrap();
+        self.chameleon_rgb = *rgb;
+        buffer
     }
 
     /// Return the pure-Rust SVG SSD window button atlas bytes (`decorations::ATLAS_BYTES`) if available.
@@ -259,7 +262,7 @@ impl UnityShell {
         expo_active: bool,
     ) -> Vec<ShellLayer> {
         // Ensure Chameleon tint is derived from the current wallpaper.
-        if self.wallpaper_cache.is_none() {
+        if self.wallpaper_cache.last().is_none_or(|(sz, _, _)| *sz != output_size) {
             let _ = self.wallpaper_buffer(output_size);
         }
 
@@ -361,11 +364,11 @@ impl UnityShell {
         }
     }
 
-    pub fn open_session_dialog(&mut self) {
+    pub fn open_session_dialog(&mut self, selected: usize) {
         self.panel.close_popups();
         self.launcher.close_popup();
         self.overlays.reset_hover();
-        self.overlay = ShellOverlay::SessionDialog { selected: 3 };
+        self.overlay = ShellOverlay::SessionDialog { selected };
     }
 
     pub fn open_switcher(&mut self, windows: &[ShellWindowSnapshot], reverse: bool) {
@@ -447,8 +450,8 @@ impl UnityShell {
         self.cancel_overlay();
         let out_h = self
             .wallpaper_cache
-            .as_ref()
-            .map(|(sz, _)| sz.h)
+            .last()
+            .map(|(sz, _, _)| sz.h)
             .unwrap_or(800);
         self.launcher
             .activate_app_slot(slot, &self.catalog, windows, out_h)
@@ -462,7 +465,7 @@ impl UnityShell {
     ) -> ShellCommand {
         if self.overlay != ShellOverlay::None {
             let active_menu = self.active_menu_for_windows(windows);
-            let cmd = self.overlays.handle_key(
+            return self.overlays.handle_key(
                 &mut self.overlay,
                 keysym,
                 utf8_char,
@@ -471,7 +474,6 @@ impl UnityShell {
                 &self.services,
                 windows,
             );
-            return self.intercept_power_action(cmd);
         }
         if keysym == smithay::input::keyboard::keysyms::KEY_Escape
             && (self.panel.close_popups() || self.launcher.close_popup())
@@ -541,7 +543,7 @@ impl UnityShell {
             self.alt_held,
         ) {
             return match action {
-                PanelAction::Command(cmd) => self.intercept_power_action(cmd),
+                PanelAction::Command(cmd) => cmd,
                 PanelAction::CloseOverlay => {
                     if self.overlay != ShellOverlay::None {
                         self.overlay = ShellOverlay::None;
@@ -560,9 +562,7 @@ impl UnityShell {
                     ShellCommand::Consumed
                 }
                 PanelAction::OpenSessionDialog(sel) => {
-                    self.launcher.close_popup();
-                    self.overlays.reset_hover();
-                    self.overlay = ShellOverlay::SessionDialog { selected: sel };
+                    self.open_session_dialog(sel);
                     ShellCommand::Consumed
                 }
             };
@@ -587,14 +587,14 @@ impl UnityShell {
                         self.overlay = ShellOverlay::None;
                         self.overlays.reset_hover();
                     }
-                    self.intercept_power_action(cmd)
+                    cmd
                 }
             };
         }
 
         // 3. Active modal overlay (or click outside overlay to dismiss it).
         if self.overlay != ShellOverlay::None {
-            let cmd = self.overlays.handle_button(
+            return self.overlays.handle_button(
                 &mut self.overlay,
                 pos,
                 button,
@@ -605,7 +605,6 @@ impl UnityShell {
                 &self.services,
                 windows,
             );
-            return self.intercept_power_action(cmd);
         }
 
         ShellCommand::None
@@ -631,12 +630,7 @@ impl UnityShell {
         self.active_window_menu_by_id(active_id)
     }
 
-    fn intercept_power_action(&self, cmd: ShellCommand) -> ShellCommand {
-        if let ShellCommand::PowerAction(ref action) = cmd {
-            self.services.trigger_power_action(action);
-        }
-        cmd
-    }
+
 }
 
 fn collect_switcher_app_ids(windows: &[ShellWindowSnapshot]) -> Vec<String> {

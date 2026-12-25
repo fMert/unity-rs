@@ -250,7 +250,7 @@ impl Unity {
         if !self.ssd_enabled || self.shell_raised || self.session_locked || self.overview.is_some() {
             return None;
         }
-        if let Some(out) = self.space.outputs().next() {
+        if let Some(out) = self.space.output_under(pos).next() {
             let map = layer_map_for_output(out);
             let rel = pos - self.space.output_geometry(out)?.loc.to_f64();
             if [Layer::Overlay, Layer::Top]
@@ -280,6 +280,12 @@ impl Unity {
             }
         }
         None
+    }
+
+    pub(crate) fn clamp_pointer(&self, pos: Point<f64, Logical>)
+        -> Option<(Point<f64, Logical>, Rectangle<i32, Logical>)>
+    {
+        clamp_to_outputs(pos, self.space.outputs().filter_map(|out| self.space.output_geometry(out)))
     }
 
     fn update_decoration_cursor(&mut self, pos: Point<f64, Logical>) {
@@ -468,17 +474,10 @@ impl Unity {
                 }
             }
             InputEvent::PointerMotion { event } => {
-                let output_geo = self.output_geometry();
                 let delta = event.delta();
-                let mut pos = self.pointer_location + delta;
-                pos.x = pos.x.clamp(
-                    output_geo.loc.x as f64,
-                    (output_geo.loc.x + output_geo.size.w - 1) as f64,
-                );
-                pos.y = pos.y.clamp(
-                    output_geo.loc.y as f64,
-                    (output_geo.loc.y + output_geo.size.h - 1) as f64,
-                );
+                let Some((pos, output_geo)) = self.clamp_pointer(self.pointer_location + delta) else {
+                    return;
+                };
                 self.pointer_location = pos;
 
                 let serial = SERIAL_COUNTER.next_serial();
@@ -490,23 +489,24 @@ impl Unity {
                     })
                 );
                 let out_size = output_geo.size;
+                let local = pos - output_geo.loc.to_f64();
                 let shell_wants = !locked
                     && self
                         .shell
                         .as_ref()
-                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                        .is_some_and(|s| s.wants_pointer(local, out_size));
                 if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
                     let snapshots = self.shell_window_snapshots();
                     if let Some(ref mut shell) = self.shell {
-                        shell.handle_pointer_motion(pos, out_size, &snapshots, spread_active);
+                        shell.handle_pointer_motion(local, out_size, &snapshots, spread_active);
                     }
                     self.cursor_status = CursorImageStatus::default_named();
                     self.cursor_dirty = true;
                 }
                 let under = if locked {
-                    self.lock_surfaces
-                        .first()
-                        .map(|s| (s.wl_surface().clone(), Point::default()))
+                    self.space.output_under(pos).next()
+                        .and_then(|out| self.lock_surfaces.get(out))
+                        .map(|s| (s.wl_surface().clone(), output_geo.loc.to_f64()))
                 } else if self.overview.is_some() {
                     if self.point_in_work_area(pos) {
                         self.overview_pointer_motion(pos);
@@ -546,14 +546,11 @@ impl Unity {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                let Some(output) = self.space.outputs().next() else {
-                    return;
-                };
-                let Some(output_geo) = self.space.output_geometry(output) else {
-                    return;
-                };
-
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let Some(bounds) = self.space.outputs()
+                    .filter_map(|out| self.space.output_geometry(out))
+                    .reduce(Rectangle::merge) else { return };
+                let raw = event.position_transformed(bounds.size) + bounds.loc.to_f64();
+                let Some((pos, output_geo)) = self.clamp_pointer(raw) else { return };
                 self.pointer_location = pos;
 
                 let serial = SERIAL_COUNTER.next_serial();
@@ -566,23 +563,24 @@ impl Unity {
                     })
                 );
                 let out_size = output_geo.size;
+                let local = pos - output_geo.loc.to_f64();
                 let shell_wants = !locked
                     && self
                         .shell
                         .as_ref()
-                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                        .is_some_and(|s| s.wants_pointer(local, out_size));
                 if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
                     let snapshots = self.shell_window_snapshots();
                     if let Some(ref mut shell) = self.shell {
-                        shell.handle_pointer_motion(pos, out_size, &snapshots, spread_active);
+                        shell.handle_pointer_motion(local, out_size, &snapshots, spread_active);
                     }
                     self.cursor_status = CursorImageStatus::default_named();
                     self.cursor_dirty = true;
                 }
                 let under = if locked {
-                    self.lock_surfaces
-                        .first()
-                        .map(|s| (s.wl_surface().clone(), Point::default()))
+                    self.space.output_under(pos).next()
+                        .and_then(|out| self.lock_surfaces.get(out))
+                        .map(|s| (s.wl_surface().clone(), output_geo.loc.to_f64()))
                 } else if self.overview.is_some() {
                     if self.point_in_work_area(pos) {
                         self.overview_pointer_motion(pos);
@@ -622,7 +620,9 @@ impl Unity {
                 const BTN_RIGHT: u32 = 0x111;
                 if !locked && !pointer.is_grabbed() {
                     let pos = pointer.current_location();
-                    let out_size = self.output_geometry().size;
+                    let geo = self.output_geometry();
+                    let out_size = geo.size;
+                    let local = pos - geo.loc.to_f64();
                     let spread_active = matches!(
                         self.overview,
                         Some(crate::overview::OverviewState {
@@ -633,7 +633,7 @@ impl Unity {
                     let shell_wants = self
                         .shell
                         .as_ref()
-                        .is_some_and(|s| s.wants_pointer(pos, out_size));
+                        .is_some_and(|s| s.wants_pointer(local, out_size));
                     if shell_wants && (self.overview.is_none() || !self.point_in_work_area(pos)) {
                         let snapshots = self.shell_window_snapshots();
                         let pressed = button_state == ButtonState::Pressed;
@@ -642,7 +642,7 @@ impl Unity {
                             .as_mut()
                             .map(|s| {
                                 s.handle_pointer_button(
-                                    pos,
+                                    local,
                                     button,
                                     pressed,
                                     out_size,
@@ -828,7 +828,7 @@ impl Unity {
                     }
 
                     // Check interactive overlay/top layer-shell surfaces.
-                    let layer_focus: Option<WlSurface> = self.space.outputs().next().and_then(|o| {
+                    let layer_focus: Option<WlSurface> = self.space.output_under(pos).next().and_then(|o| {
                         let out_geo = self.space.output_geometry(o)?;
                         let rel = pos - out_geo.loc.to_f64();
                         let map = layer_map_for_output(o);
@@ -966,5 +966,33 @@ mod tests {
             match_unity_shortcut(&mods, keysyms::KEY_Down),
             Some(CompositorAction::MoveWindowWorkspace(0, 1))
         ));
+    }
+}
+
+// DRM arranges outputs left-to-right. Select by horizontal position first so a
+// pointer crossing onto a shorter display can slide along its bottom edge.
+fn clamp_to_outputs(
+    pos: Point<f64, Logical>,
+    outputs: impl Iterator<Item = Rectangle<i32, Logical>>,
+) -> Option<(Point<f64, Logical>, Rectangle<i32, Logical>)> {
+    let output = outputs.filter(|r| r.size.w > 0 && r.size.h > 0).min_by_key(|r| {
+        let x = pos.x.floor() as i32;
+        x.abs_diff(x.clamp(r.loc.x, r.loc.x + r.size.w - 1))
+    })?;
+    let clamp = |v: f64, start: i32, length: i32| {
+        v.clamp(start as f64, (start + length) as f64 - 0.001)
+    };
+    Some(((clamp(pos.x, output.loc.x, output.size.w),
+           clamp(pos.y, output.loc.y, output.size.h)).into(), output))
+}
+
+#[test]
+fn pointer_crosses_displays_and_stays_in_connected_area() {
+    let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+    let right = Rectangle::new((1920, 0).into(), (1280, 720).into());
+    for (x, expected) in [(1919.9, left), (1920.0, right), (4000.0, right), (-1.0, left)] {
+        let (pos, output) = clamp_to_outputs((x, 900.0).into(), [right, left].into_iter()).unwrap();
+        assert_eq!(output, expected);
+        assert!(output.to_f64().contains(pos));
     }
 }

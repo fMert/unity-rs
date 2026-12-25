@@ -123,7 +123,9 @@ pub struct Unity {
     pub session_locked: bool,
     pub pending_lock: Option<smithay::wayland::session_lock::SessionLocker>,
     pub lock_client: Option<ClientId>,
-    pub lock_surfaces: Vec<LockSurface>,
+    pub lock_surfaces: HashMap<smithay::output::Output, LockSurface>,
+    pub lock_generation: u64,
+    launched: Vec<std::process::Child>,
     pub shortcut_inhibitors: Vec<KeyboardShortcutsInhibitor>,
 
     // Rootless XWayland WM (active in --session mode)
@@ -282,7 +284,9 @@ impl Unity {
             session_locked: false,
             pending_lock: None,
             lock_client: None,
-            lock_surfaces: Vec::new(),
+            lock_surfaces: HashMap::new(),
+            lock_generation: 0,
+            launched: Vec::new(),
             shortcut_inhibitors: Vec::new(),
 
             xwm: None,
@@ -379,9 +383,8 @@ impl Unity {
     }
 
     pub fn output_geometry(&self) -> Rectangle<i32, Logical> {
-        self.space
-            .outputs()
-            .next()
+        self.space.output_under(self.pointer_location).next()
+            .or_else(|| self.space.outputs().next())
             .and_then(|o| self.space.output_geometry(o))
             .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1280, 800).into()))
     }
@@ -401,7 +404,7 @@ impl Unity {
                 ((out.size.w - x).max(1), (out.size.h - y).max(1)).into(),
             );
         }
-        if let Some(output) = self.space.outputs().next() {
+        if let Some(output) = self.space.output_under(self.pointer_location).next() {
             let zone = layer_map_for_output(output).non_exclusive_zone();
             if zone.size.w > 0 && zone.size.h > 0 {
                 return zone;
@@ -433,6 +436,7 @@ impl Unity {
 
     /// Periodic tick for the pure Rust Unity 7 shell (Super-hold shortcuts + D-Bus menu/clock updates).
     pub fn tick_shell(&mut self) -> bool {
+        self.launched.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         if self.shell.is_none() || self.session_locked {
             return false;
         }
@@ -449,7 +453,6 @@ impl Unity {
                 }
             }
         }
-        let snapshots = self.shell_window_snapshots();
         let active_win = self.focused_window();
         let active_id = active_win.as_ref().map(window_ext::window_id);
         let active_meta = active_win.as_ref().map(|w| {
@@ -459,7 +462,7 @@ impl Unity {
             (app_id, am_svc, am_path, gtk_bus, gtk_mb, gtk_am, gtk_win)
         });
         if let Some(ref mut shell) = self.shell {
-            if shell.tick(&snapshots, active_id, active_meta) {
+            if shell.tick(active_id, active_meta) {
                 changed = true;
             }
         }
@@ -513,12 +516,14 @@ impl Unity {
                 self.exit_overview(true);
             }
             ShellCommand::LaunchApp { exec, terminal } => {
-                crate::shell::apps::AppCatalog::launch_app(
+                if let Some(child) = crate::shell::apps::AppCatalog::launch_app(
                     &exec,
                     terminal,
                     &self.socket_name,
                     self.xwayland_display,
-                );
+                ) {
+                    self.launched.push(child);
+                }
             }
             ShellCommand::LockSession => {
                 if let Some(ref shell) = self.shell {
@@ -596,7 +601,7 @@ impl Unity {
                     cmd = shell.commit_switcher(&snapshots);
                 }
                 "shutdown" | "logout" | "reboot" => {
-                    shell.open_session_dialog();
+                    shell.open_session_dialog(match action { "logout" => 4, "reboot" => 2, _ => 3 });
                 }
                 "close_overlays" => {
                     shell.set_super_held(false);
@@ -1414,7 +1419,7 @@ impl Unity {
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         if self.decoration_under(pos).is_some() { return None; }
-        let output = self.space.outputs().next();
+        let output = self.space.output_under(pos).next();
         if let Some(output) = output {
             let output_geo = self.space.output_geometry(output).unwrap_or_default();
             let rel_pos = pos - output_geo.loc.to_f64();

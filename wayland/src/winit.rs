@@ -122,7 +122,7 @@ impl OutputWindow {
                         work.size.w = (work.size.w + screen.size.w - previous.size.w).max(1);
                         work.size.h = (work.size.h + screen.size.h - previous.size.h).max(1);
                     }
-                    for lock in &state.lock_surfaces {
+                    if let Some(lock) = state.lock_surfaces.get(&target) {
                         lock.with_pending_state(|s| {
                             s.size = Some((screen.size.w as u32, screen.size.h as u32).into());
                         });
@@ -269,20 +269,6 @@ impl OutputWindow {
                 }
             }
 
-            // 0-copy GPU-resident Dual-Kawase blur directly on the desktop scene.
-            let blurred_tex = if state.shell.is_some() {
-                self.blur.blur_elements_scaled(
-                    renderer,
-                    size,
-                    scale,
-                    &desktop_elements,
-                    [0.18, 0.04, 0.14, 1.0],
-                    crate::blur::DEFAULT_BLUR_PASSES,
-                )
-            } else {
-                None
-            };
-
             let mut elements: Vec<UnityRenderElement> = Vec::new();
             if let CursorImageStatus::Surface(ref surface) = state.cursor_status {
                 let hotspot = with_states(surface, |states| {
@@ -332,6 +318,12 @@ impl OutputWindow {
                     spread_active,
                     expo_active,
                 );
+                let blurred_tex = crate::blur::capture_size(size, scale, &layers).and_then(|capture| {
+                    self.blur.blur_elements_scaled(
+                        renderer, capture, scale, &desktop_elements,
+                        [0.18, 0.04, 0.14, 1.0], crate::blur::DEFAULT_BLUR_PASSES,
+                    ).map(|texture| (texture, capture))
+                });
                 for (rect, buf, needs_blur) in layers {
                     let phys_loc = rect.loc.to_physical_precise_round(scale);
                     if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -346,9 +338,9 @@ impl OutputWindow {
                         elements.push(UnityRenderElement::from(elem));
                     }
                     if needs_blur {
-                        if let Some(ref btex) = blurred_tex {
+                        if let Some((ref btex, capture)) = blurred_tex {
                             if let Some(blur_elem) =
-                                self.blur.region_element(btex, size, rect, scale)
+                                self.blur.region_element(btex, capture, rect, scale)
                             {
                                 elements.push(UnityRenderElement::from(blur_elem));
                             }
@@ -410,7 +402,7 @@ impl OutputWindow {
                 // ext-session-lock-v1 security guarantee: never expose desktop windows while locked.
                 let mut elements: Vec<UnityRenderElement> =
                     cursor_elements.into_iter().map(UnityRenderElement::from).collect();
-                for lock_surface in &state.lock_surfaces {
+                if let Some(lock_surface) = state.lock_surfaces.get(&self.output) {
                     let lock_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                         render_elements_from_surface_tree(
                             renderer,
@@ -456,7 +448,7 @@ impl OutputWindow {
         let elapsed = state.start_time.elapsed();
         let mut visible = false;
         if state.session_locked {
-            for lock_surface in &state.lock_surfaces {
+            if let Some(lock_surface) = state.lock_surfaces.get(&self.output) {
                 visible = true;
                 smithay::desktop::utils::send_frames_surface_tree(
                     lock_surface.wl_surface(),

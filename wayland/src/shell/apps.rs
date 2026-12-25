@@ -153,10 +153,10 @@ impl AppCatalog {
         terminal: bool,
         wayland_socket: &OsStr,
         x_display: Option<u32>,
-    ) {
+    ) -> Option<std::process::Child> {
         let args = split_exec_args(exec);
         if args.is_empty() {
-            return;
+            return None;
         }
 
         let (program, cmd_args) = if terminal {
@@ -182,9 +182,9 @@ impl AppCatalog {
             cmd.env_remove("DISPLAY");
         }
 
-        if let Err(err) = cmd.spawn() {
+        cmd.spawn().map_err(|err| {
             eprintln!("unity-wayland: failed to launch `{program}`: {err}");
-        }
+        }).ok()
     }
 }
 

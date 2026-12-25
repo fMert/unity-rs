@@ -2,6 +2,7 @@
 //! Pure Rust native D-Bus Global Menu (`com.canonical.dbusmenu` + GTK 3/4 `org.gtk.Menus` /
 //! `org.gtk.Actions`) and Unity 7 Top Panel system indicators on a non-blocking worker thread.
 
+use futures_lite::StreamExt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -71,7 +72,9 @@ struct MenuTarget {
     is_gtk: bool,
 }
 
+#[derive(Clone)]
 enum WorkerCmd {
+    ClearMenu,
     FetchMenu {
         window_id: u64,
         app_id: String,
@@ -156,6 +159,10 @@ impl SystemServices {
         });
     }
 
+    pub fn clear_menu(&self) {
+        let _ = self.tx.send(WorkerCmd::ClearMenu);
+    }
+
     /// Asynchronously activate a clicked menu entry on the owning application over D-Bus.
     pub fn activate_menu_item(&self, window_id: u64, entry: &MenuEntry) {
         if !entry.enabled || entry.is_separator {
@@ -219,6 +226,43 @@ pub fn strip_menu_mnemonic(raw: &str) -> String {
     out.trim().to_string()
 }
 
+// Keep subscriptions on the D-Bus worker, never on the compositor thread.
+// Dropping the watch cancels the signal streams and balances GTK Start/End.
+#[derive(Default)]
+struct MenuWatch {
+    changed: Arc<AtomicBool>,
+    streams: Vec<zbus::Task<()>>,
+    gtk: Vec<(Connection, String, String, Vec<u32>)>,
+}
+
+impl MenuWatch {
+    fn subscribe(&mut self, conn: &Connection, service: &str, path: &str, iface: &str) -> zbus::Result<()> {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(service)?.path(path)?.interface(iface)?.build();
+        let mut stream = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None)?.into_inner();
+        let changed = self.changed.clone();
+        self.streams.push(conn.inner().executor().spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                if matches!(msg.header().member().map(|m| m.as_str()),
+                    Some("Changed" | "LayoutUpdated" | "ItemsPropertiesUpdated")) {
+                    changed.store(true, Ordering::Release);
+                }
+            }
+        }, "unity-menu-signals"));
+        Ok(())
+    }
+}
+
+impl Drop for MenuWatch {
+    fn drop(&mut self) {
+        self.streams.clear();
+        for (conn, bus, path, groups) in self.gtk.drain(..) {
+            let _ = conn.call_method(Some(bus.as_str()), path.as_str(), Some("org.gtk.Menus"), "End", &(groups,));
+        }
+    }
+}
+
 fn worker_loop(
     rx: mpsc::Receiver<WorkerCmd>,
     shared: Arc<Mutex<SharedState>>,
@@ -228,26 +272,39 @@ fn worker_loop(
     let mut system_bus: Option<Connection> = None;
     let mut next_poll = Instant::now() + STATUS_POLL_INTERVAL;
 
+    let mut active = None;
+    let mut watch = MenuWatch::default();
     loop {
-        let wait = next_poll.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait) {
-            Ok(cmd) => {
-                if session_bus.is_none() {
-                    session_bus = Connection::session().ok();
-                }
-                handle_worker_cmd(cmd, &mut session_bus, &mut system_bus, &shared, &dirty);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let latest = poll_system_status();
-                if let Ok(mut guard) = shared.lock() {
-                    if guard.status != latest {
-                        guard.status = latest;
-                        dirty.store(true, Ordering::Release);
-                    }
-                }
-                next_poll = Instant::now() + STATUS_POLL_INTERVAL;
-            }
+        let mut wait = next_poll.saturating_duration_since(Instant::now());
+        if !watch.streams.is_empty() {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        let cmd = match rx.recv_timeout(wait) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) if watch.changed.swap(false, Ordering::AcqRel) => active.clone(),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some(cmd) = cmd {
+            if session_bus.is_none() {
+                session_bus = Connection::session().ok();
+            }
+            match cmd {
+                WorkerCmd::FetchMenu { .. } => active = Some(cmd.clone()),
+                WorkerCmd::ClearMenu => active = None,
+                _ => {}
+            }
+            handle_worker_cmd(cmd, &mut session_bus, &mut system_bus, &shared, &dirty, &mut watch);
+        }
+        if Instant::now() >= next_poll {
+            let latest = poll_system_status();
+            if let Ok(mut guard) = shared.lock() {
+                if guard.status != latest {
+                    guard.status = latest;
+                    dirty.store(true, Ordering::Release);
+                }
+            }
+            next_poll = Instant::now() + STATUS_POLL_INTERVAL;
         }
     }
 }
@@ -258,8 +315,16 @@ fn handle_worker_cmd(
     system_bus: &mut Option<Connection>,
     shared: &Arc<Mutex<SharedState>>,
     dirty: &Arc<AtomicBool>,
+    watch: &mut MenuWatch,
 ) {
     match cmd {
+        WorkerCmd::ClearMenu => {
+            *watch = MenuWatch::default();
+            if let Ok(mut guard) = shared.lock() {
+                guard.menus.clear();
+                guard.targets.clear();
+            }
+        }
         WorkerCmd::FetchMenu {
             window_id,
             app_id,
@@ -273,8 +338,9 @@ fn handle_worker_cmd(
             let Some(conn) = session_bus.as_ref() else {
                 return;
             };
+            let mut next = MenuWatch::default();
             let fetched = fetch_window_menu(
-                conn,
+                &mut next, conn,
                 window_id,
                 &app_id,
                 &appmenu_service,
@@ -284,12 +350,17 @@ fn handle_worker_cmd(
                 &gtk_appmenu_path,
                 &gtk_window_path,
             );
-            if let Some((menu_data, target)) = fetched {
-                if let Ok(mut guard) = shared.lock() {
+            // Install the new listener before retiring the previous one so
+            // a change during GetLayout/Start is picked up on the next tick.
+            *watch = next;
+            if let Ok(mut guard) = shared.lock() {
+                guard.menus.clear();
+                guard.targets.clear();
+                if let Some((menu_data, target)) = fetched {
                     guard.menus.insert(window_id, menu_data);
                     guard.targets.insert(window_id, target);
-                    dirty.store(true, Ordering::Release);
                 }
+                dirty.store(true, Ordering::Release);
             }
         }
         WorkerCmd::ActivateEntry {
@@ -344,6 +415,7 @@ fn handle_worker_cmd(
 
 #[allow(clippy::too_many_arguments)]
 fn fetch_window_menu(
+    watch: &mut MenuWatch,
     conn: &Connection,
     window_id: u64,
     app_id: &str,
@@ -356,6 +428,7 @@ fn fetch_window_menu(
 ) -> Option<(WindowMenuData, MenuTarget)> {
     // Path A: Canonical `com.canonical.dbusmenu` (Qt5/Qt6, Electron, GTK appmenu-gtk-module).
     if !appmenu_service.is_empty() && !appmenu_path.is_empty() {
+        let _ = watch.subscribe(conn, appmenu_service, appmenu_path, "com.canonical.dbusmenu");
         if let Some(top_items) = fetch_dbusmenu_layout(conn, appmenu_service, appmenu_path) {
             let mut flat_commands = Vec::new();
             collect_hud_commands(
@@ -398,7 +471,7 @@ fn fetch_window_menu(
     let mut active_menu_path = String::new();
 
     if !menubar_path.is_empty() {
-        if let Some(items) = fetch_gtk_menu(conn, &bus, &menubar_path) {
+        if let Some(items) = fetch_gtk_menu(watch, conn, &bus, &menubar_path) {
             if !items.is_empty() {
                 top_items = items;
                 active_menu_path = menubar_path.clone();
@@ -406,7 +479,7 @@ fn fetch_window_menu(
         }
     }
     if top_items.is_empty() && !appmenu_path_resolved.is_empty() {
-        if let Some(items) = fetch_gtk_menu(conn, &bus, &appmenu_path_resolved) {
+        if let Some(items) = fetch_gtk_menu(watch, conn, &bus, &appmenu_path_resolved) {
             if !items.is_empty() {
                 top_items = items;
                 active_menu_path = appmenu_path_resolved.clone();
@@ -672,7 +745,8 @@ fn derive_gtk_base_path(
 type GtkMenuGroupItem = (u32, u32, Vec<HashMap<String, OwnedValue>>);
 type GtkMenuGroups = HashMap<(u32, u32), Vec<HashMap<String, OwnedValue>>>;
 
-fn fetch_gtk_menu(conn: &Connection, bus: &str, path: &str) -> Option<Vec<MenuEntry>> {
+fn fetch_gtk_menu(watch: &mut MenuWatch, conn: &Connection, bus: &str, path: &str) -> Option<Vec<MenuEntry>> {
+    let _ = watch.subscribe(conn, bus, path, "org.gtk.Menus");
     let initial_groups: Vec<u32> = (0..10).collect();
     let reply = conn
         .call_method(
@@ -684,6 +758,7 @@ fn fetch_gtk_menu(conn: &Connection, bus: &str, path: &str) -> Option<Vec<MenuEn
         )
         .ok()?;
 
+    watch.gtk.push((conn.clone(), bus.into(), path.into(), initial_groups.clone()));
     let raw_groups: Vec<GtkMenuGroupItem> = reply.body().deserialize().ok()?;
 
     let mut started_groups: HashSet<u32> = initial_groups.into_iter().collect();
@@ -705,6 +780,7 @@ fn fetch_gtk_menu(conn: &Connection, bus: &str, path: &str) -> Option<Vec<MenuEn
             "Start",
             &(missing.clone(),),
         ) {
+            watch.gtk.last_mut()?.3.extend_from_slice(&missing);
             if let Ok(extra_groups) = extra_reply.body().deserialize::<Vec<GtkMenuGroupItem>>() {
                 for (group, menu_id, items) in extra_groups {
                     map.insert((group, menu_id), items);
@@ -713,9 +789,6 @@ fn fetch_gtk_menu(conn: &Connection, bus: &str, path: &str) -> Option<Vec<MenuEn
         }
         started_groups.extend(missing);
     }
-
-    let end_groups: Vec<u32> = started_groups.into_iter().collect();
-    let _ = conn.call_method(Some(bus), path, Some("org.gtk.Menus"), "End", &(end_groups,));
 
     let mut visited = HashSet::new();
     let entries = build_gtk_entries(&map, (0, 0), 0, &mut visited);
@@ -1175,7 +1248,7 @@ fn execute_power_action(system_bus: Option<&Connection>, action: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status();
 }
 
 #[cfg(test)]

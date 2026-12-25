@@ -282,7 +282,8 @@ pub fn preview(mode: Mode) -> Result {
         }
     } else {
         fs::create_dir_all(".unity/captures")?;
-        for name in ["inner.xwd", "outer.xwd", "outer.png"] {
+        for name in ["inner.xwd", "outer.xwd", "outer.png", "native-desktop.xwd", "native-shortcuts.xwd",
+                     "native-menu.xwd", "native-updated.xwd"] {
             let file = Path::new(".unity/captures").join(name);
             if file.exists() {
                 fs::remove_file(file)?;
@@ -309,6 +310,7 @@ pub fn preview(mode: Mode) -> Result {
             "sh",
             "-ec",
             r#"
+                export TEST_X_DISPLAY="$DISPLAY"
                 GDK_BACKEND=wayland unity-wayland -- gtk3-demo --autoquit
                 unity-wayland --session sh -ec '
                     test -n "$WAYLAND_DISPLAY"
@@ -317,7 +319,6 @@ pub fn preview(mode: Mode) -> Result {
                     python3 /run/check-ipc.py
                     GDK_BACKEND=x11 gtk3-demo --autoquit
                 '
-                export TEST_X_DISPLAY="$DISPLAY"
                 exec unity-wayland -- unity-wayland --test
             "#,
         ]);
@@ -358,6 +359,33 @@ fn compare_frames() -> Result {
             .into());
         }
     }
-    eprintln!("Unity Wayland: 1280×800, zero differing pixels against X11 and Xwayland. See .unity/captures/outer.png");
+    eprintln!("X11/Compiz transport: 1280×800, zero differing pixels against X11 and Xwayland.");
+    // These are the native Rust shell frames, separate from the Compiz transfer test.
+    for name in ["desktop", "shortcuts", "menu", "updated"] {
+        let stem = format!(".unity/captures/native-{name}");
+        run(Command::new("convert").args([format!("{stem}.xwd"), format!("{stem}.png")]))?;
+    }
+    check_native_change("desktop", "shortcuts", "800x480+270+160", 50_000)?;
+    check_native_change("menu", "updated", "480x30+10+0", 100)?;
+    eprintln!("Native Rust shell: shortcuts and live GTK menu change verified. See .unity/captures/native-*.png");
+    Ok(())
+}
+
+fn check_native_change(before: &str, after: &str, crop: &str, minimum: usize) -> Result {
+    let pixels = |name| -> Result<Vec<u8>> {
+        let image = format!(".unity/captures/native-{name}.png");
+        let result = Command::new("convert")
+            .args([&image, "-crop", crop, "-depth", "8", "RGB:-"]).output()?;
+        if !result.status.success() || result.stdout.is_empty() {
+            return Err(format!("Cannot read {image}").into());
+        }
+        Ok(result.stdout)
+    };
+    let a = pixels(before)?;
+    let b = pixels(after)?;
+    let changed = a.chunks_exact(3).zip(b.chunks_exact(3)).filter(|(a, b)| a != b).count();
+    if a.len() != b.len() || changed < minimum {
+        return Err(format!("Native shell {before} -> {after}: only {changed} pixels changed").into());
+    }
     Ok(())
 }

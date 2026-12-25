@@ -112,6 +112,7 @@ impl SessionLockHandler for Unity {
     fn lock(&mut self, confirmation: SessionLocker) {
         if self.session_locked { return; }
         self.lock_client = confirmation.ext_session_lock().client().map(|c| c.id());
+        self.lock_generation = self.lock_generation.wrapping_add(1);
         self.pending_lock = Some(confirmation);
         self.session_locked = true;
         self.super_pressed_alone = false;
@@ -151,17 +152,19 @@ impl SessionLockHandler for Unity {
         self.emit_ipc_event("session_unlocked", None);
     }
 
-    fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
+    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
         if !self.session_locked || !surface.wl_surface().client().is_some_and(|c| Some(c.id()) == self.lock_client) {
             return;
         }
-        let out_size = self.output_geometry().size;
+        let Some(output) = smithay::output::Output::from_resource(&output) else { return };
+        let Some(geo) = self.space.output_geometry(&output) else { return };
+        let out_size = geo.size;
         surface.with_pending_state(|state| {
             state.size = Some((out_size.w.max(1) as u32, out_size.h.max(1) as u32).into());
         });
         surface.send_configure();
         let wl = surface.wl_surface().clone();
-        self.lock_surfaces.push(surface);
+        self.lock_surfaces.insert(output, surface);
         if self.session_locked {
             let serial = SERIAL_COUNTER.next_serial();
             if let Some(kb) = self.seat.get_keyboard() {

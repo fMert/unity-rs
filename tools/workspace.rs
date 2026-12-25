@@ -15,6 +15,7 @@ const DESKTOP: &str = include_str!("../vendor/desktop-amd64.lock");
 const CACHE: &str = ".unity/debs";
 const ROOT: &str = ".unity/sysroot";
 const WORK: &str = ".unity/packages";
+const REVISION: &str = "+unityrs2";
 const LOCAL: &[&str] = &["nux", "compiz", "unity-session", "unity"];
 
 fn run(cmd: &mut Command) -> Result {
@@ -330,7 +331,7 @@ fn package(pkg: &str) -> Result {
         .lines()
         .next()
         .ok_or("missing changelog")?
-        .replacen(") ", "+unityrs1) ", 1);
+        .replacen(") ", &format!("{REVISION}) "), 1);
     let date = old
         .lines()
         .find_map(|l| l.strip_prefix(" -- ")?.split_once(">  ").map(|p| p.1))
@@ -411,7 +412,7 @@ fn test_bundle() -> Result {
         let prefix = format!("Inst {name} ");
         if !output
             .lines()
-            .any(|l| l.starts_with(&prefix) && l.contains("+unityrs1"))
+            .any(|l| l.starts_with(&prefix) && l.contains(REVISION))
         {
             return Err(format!("APT did not select the local build of {name}").into());
         }
@@ -434,6 +435,10 @@ fn bundle() -> Result {
                     && p.extension().is_some_and(|e| e == "deb")
             })
             .ok_or_else(|| format!("Missing {name}. Run ./unity-rs build"))?;
+        // Older builds launched a second, incompatible C++ shell in --session.
+        if !src.file_name().unwrap().to_string_lossy().contains(REVISION) {
+            return Err(format!("Stale {name} package. Run ./unity-rs build before bundling").into());
+        }
         files.push(src);
     }
     for lock in [DESKTOP, SYSTEM, wayland::RUNTIME] {

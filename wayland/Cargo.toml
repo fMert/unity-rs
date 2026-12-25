@@ -9,6 +9,7 @@ publish = false
 [features]
 default = ["drm"]
 drm = [
+    "dep:xcursor",
     "smithay/backend_drm",
     "smithay/backend_gbm",
     "smithay/backend_libinput",
@@ -20,6 +21,9 @@ drm = [
 [dependencies]
 ab_glyph = "0.2"
 bitflags = "2"
+futures-lite = "2"
+image = { version = "=0.25.8", default-features = false, features = ["jpeg", "webp", "bmp", "gif"] }
+xcursor = { version = "0.3", optional = true }
 png = "0.17"
 resvg = { version = "0.45", default-features = false }
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend", "xwayland"] }

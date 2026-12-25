@@ -78,7 +78,6 @@ pub struct AssetCache {
     images: HashMap<(PathBuf, u32, u32), Option<RgbaImage>>,
     icons: HashMap<(String, u32), Option<RgbaImage>>,
     ssd_atlas: Option<Option<Vec<u8>>>,
-    wallpaper: Option<(u32, u32, RgbaImage, [u8; 3])>,
 }
 
 impl AssetCache {
@@ -139,22 +138,15 @@ impl AssetCache {
         atlas
     }
 
-    /// Load the configured PNG wallpaper or generate Unity 7's Ubuntu Aubergine gradient,
+    /// Load the configured wallpaper or generate Unity 7's Ubuntu Aubergine gradient,
     /// returning `(wallpaper, chameleon_rgb)`.
     pub fn load_wallpaper(&mut self, w: u32, h: u32) -> (RgbaImage, [u8; 3]) {
         let w = w.max(1);
         let h = h.max(1);
-        if let Some((cw, ch, img, rgb)) = &self.wallpaper {
-            if *cw == w && *ch == h {
-                return (img.clone(), *rgb);
-            }
-        }
-
-        let img = read_wallpaper_png_path()
-            .and_then(|path| load_png_cover(&path, w, h))
+        let img = read_wallpaper_path()
+            .and_then(|path| load_wallpaper_cover(&path, w, h))
             .unwrap_or_else(|| generate_aubergine_wallpaper(w, h));
         let chameleon = compute_chameleon_color(&img);
-        self.wallpaper = Some((w, h, img.clone(), chameleon));
         (img, chameleon)
     }
 }
@@ -269,6 +261,10 @@ fn decode_png_rgba(path: &Path) -> Option<RgbaImage> {
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let dimensions = reader.info();
+    if u64::from(dimensions.width) * u64::from(dimensions.height) > 64 * 1024 * 1024 {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
@@ -338,8 +334,20 @@ fn scale_rgba_fit(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     }
 }
 
-fn load_png_cover(path: &Path, dst_w: u32, dst_h: u32) -> Option<RgbaImage> {
-    let src = decode_png_rgba(path)?;
+fn load_wallpaper_cover(path: &Path, dst_w: u32, dst_h: u32) -> Option<RgbaImage> {
+    let mut reader = image::ImageReader::new(BufReader::new(File::open(path).ok()?))
+        .with_guessed_format().ok()?;
+    let src = if reader.format() == Some(image::ImageFormat::Png) {
+        decode_png_rgba(path)?
+    } else {
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        reader.limits(limits);
+        let img = reader.decode().ok()?.into_rgba8();
+        RgbaImage { width: img.width(), height: img.height(), data: img.into_raw() }
+    };
     if src.width == dst_w && src.height == dst_h {
         return Some(src);
     }
@@ -433,7 +441,7 @@ fn premul_sample(src: &RgbaImage, x: i32, y: i32) -> [f32; 4] {
     ]
 }
 
-fn read_wallpaper_png_path() -> Option<PathBuf> {
+fn read_wallpaper_path() -> Option<PathBuf> {
     let output = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.background", "picture-uri"])
         .stdin(Stdio::null())
@@ -448,11 +456,7 @@ fn read_wallpaper_png_path() -> Option<PathBuf> {
     let path_str = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     let decoded = percent_decode(path_str);
     let path = PathBuf::from(decoded);
-    let is_png = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    (is_png && path.is_file()).then_some(path)
+    path.is_file().then_some(path)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -817,6 +821,19 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_png_wallpapers_are_decoded_by_content_and_cropped() {
+        let path = std::env::temp_dir().join(format!("unity-wallpaper-{}.dat", std::process::id()));
+        let img = image::RgbImage::from_pixel(20, 10, image::Rgb([240, 32, 16]));
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::WebP, image::ImageFormat::Bmp] {
+            img.save_with_format(&path, format).unwrap();
+            let cover = load_wallpaper_cover(&path, 8, 8).unwrap();
+            assert_eq!((cover.width, cover.height), (8, 8));
+            assert!(cover.data[0] > 220);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn aubergine_wallpaper_and_chameleon_color_are_authentic() {

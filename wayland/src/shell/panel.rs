@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Authentic Unity 7 Top Panel (`24px` height):
+//! Authentic Unity 7 Top Panel (`30px` height):
 //! - Normal Ambiance/Yaru dark gradient (`#3c3b37 -> #2b2a27`) with crisp 1px bottom hairline
 //! - Translucent dark glass over 0-copy GPU blur when Dash/HUD/Spread/Expo overlay is open
 //! - Top-left `× — □` overlay buttons when Dash/HUD/Spread is open
@@ -23,7 +23,7 @@ use tiny_skia::{
 };
 
 const PANEL_BTN_SIZE: i32 = 18;
-const PANEL_BTN_Y: i32 = 3;
+const PANEL_BTN_Y: i32 = (PANEL_HEIGHT - PANEL_BTN_SIZE) / 2;
 const PANEL_BTN_X: [i32; 3] = [4, 24, 44];
 const PANEL_TEXT_AFTER_BUTTONS_X: i32 = 70;
 const PANEL_TEXT_NORMAL_X: i32 = 10;
@@ -36,7 +36,7 @@ const POPUP_MIN_W: i32 = 184;
 
 const SESSION_ITEMS: &[(&str, SessionMenuAction)] = &[
     ("Lock", SessionMenuAction::Lock),
-    ("Log Out...", SessionMenuAction::OpenDialog(0)),
+    ("Log Out...", SessionMenuAction::OpenDialog(4)),
     ("", SessionMenuAction::Separator),
     ("Suspend", SessionMenuAction::Power("suspend")),
     ("Restart...", SessionMenuAction::OpenDialog(2)),
@@ -984,7 +984,7 @@ impl PanelState {
                         draw_battery_glyph(
                             &mut pixmap,
                             rect.loc.x as f32 + 3.0,
-                            7.0,
+                            (PANEL_HEIGHT - 9) as f32 * 0.5,
                             pct,
                             status.battery_charging,
                         );

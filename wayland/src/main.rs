@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Input, grabs and protocol handling adapted from Smithay Smallvil (LICENSE.smithay).
 mod blur;
+#[cfg(feature = "drm")]
+mod cursor;
 mod decorations;
 #[cfg(feature = "drm")]
 mod drm;
@@ -263,7 +265,8 @@ fn main() -> Result {
         }
         if state.dirty && Instant::now() >= next_draw {
             rendered |= output.draw(&mut state)?;
-            state.dirty = false;
+            // Retry failed scanouts until all outputs have presented a safe frame.
+            state.dirty = state.pending_lock.is_some();
             next_draw = Instant::now() + Duration::from_micros(16_667);
         }
         state.display_handle.flush_clients()?;
